@@ -1,0 +1,1005 @@
+// Làm việc theo cấp project: danh sách project trong sidebar (chỉ project đang chọn mở ra),
+// chuyển ngữ cảnh (phiên AI + tab file + terminal) khi đổi project, chế độ xem Tệp / Agent.
+//
+// Mỗi project có MỘT khung AI chính (phiên Claude Code đang hiển thị). Phiên khác của project
+// vẫn có thể chạy ngầm, chọn từ danh sách phiên để đưa lên khung chính.
+import {
+  createDir,
+  createFile,
+  deletePath,
+  FsBatch,
+  gitInfo,
+  GitInfo,
+  listClaudeSessions,
+  listFiles,
+  renamePath,
+  SessionInfo,
+  unwatchRoot,
+  watchRoot,
+} from './api';
+import { EditorManager, GroupState } from './editor';
+import { lsp, Target } from './lsp';
+import { basename, dirname, pathKey, relative } from './path';
+import { fuzzy, quickPick, searchFiles, splitLine } from './quickopen';
+import { TerminalPanel } from './terminal';
+import { FileTree, TreeEntry } from './tree';
+import { choose, el, MenuItem, promptText, showMenu, toast } from './ui';
+
+export type SidebarMode = 'files' | 'agents' | 'commit';
+
+export interface Project {
+  root: string;
+  key: string;
+  name: string;
+  tree: FileTree;
+  filesHeader: HTMLElement;
+  filesBody: HTMLElement;
+  agentsHeader: HTMLElement;
+  agentsBody: HTMLElement;
+  collapsed: boolean;
+  sessions: SessionInfo[];
+  sessionsLoaded: boolean;
+  showAllSessions: boolean;
+  /** Đã kích hoạt trong lần chạy này (đã khôi phục tab đã lưu) */
+  visited: boolean;
+  restoring: boolean;
+  /** Danh sách file cho Go to File (null = cần tải lại) */
+  files: string[] | null;
+  gitBranch: string | null;
+  /** Trạng thái Git gần nhất (undefined = chưa đọc, null = không phải repo) */
+  git?: GitInfo | null;
+  gitTimer?: number;
+  gitRunning: boolean;
+}
+
+interface Persisted {
+  roots: string[];
+  active: string | null;
+  tabs: Record<string, GroupState>;
+  /** Phiên AI hiển thị gần nhất của mỗi project */
+  ai: Record<string, string>;
+  /** File mở gần đây của mỗi project (mới nhất trước) — cho Recent Files */
+  recent: Record<string, string[]>;
+  /** Thư mục của các terminal đang mở của mỗi project (mở lại shell mới khi khởi động) */
+  terms: Record<string, string[]>;
+}
+
+const MAX_RECENT_FILES = 50;
+
+export interface WorkspaceHooks {
+  onActiveChange(project: Project | null): void;
+  setTerminalVisible(visible: boolean): void;
+  onAgentsRunningChange(total: number): void;
+  /** Vẽ nội dung khung AI khi project chưa có phiên nào đang hiển thị */
+  renderAiPlaceholder(project: Project | null): void;
+  /** Tiêu đề khung AI thay đổi (null = không có phiên) */
+  onAiChange(title: string | null): void;
+  /** Vùng chính hiển thị khung AI hay editor */
+  showView(view: 'ai' | 'editor'): void;
+  /** Nhánh Git của project đang chọn */
+  onGitBranch(branch: string | null): void;
+  /** Bấm nhãn nhánh ở tiêu đề project (Tệp / Agent sessions): mở menu nhánh */
+  onBranchClick(project: Project, x: number, y: number): void;
+  /** Đã đọc xong trạng thái Git của một project */
+  onGitInfo(project: Project): void;
+}
+
+const STORE_KEY = 'ge.workspace';
+const SESSIONS_SHOWN = 10;
+const POLL_MS = 5000;
+
+export class Workspace {
+  projects: Project[] = [];
+  active: Project | null = null;
+  mode: SidebarMode = 'files';
+  showIgnored = false;
+  private store: Persisted;
+  /** Đang mở lại các project lúc khởi động: chưa ghi trạng thái (tránh xoá tab của project chưa kịp thêm) */
+  private loading = false;
+
+  constructor(
+    private editor: EditorManager,
+    private shells: TerminalPanel,
+    private ai: TerminalPanel,
+    private filesEl: HTMLElement,
+    private agentsEl: HTMLElement,
+    private hooks: WorkspaceHooks,
+  ) {
+    this.store = this.readStore();
+    for (const listEl of [filesEl, agentsEl]) {
+      listEl.addEventListener('contextmenu', (e) => {
+        if (e.target === listEl) e.preventDefault();
+      });
+    }
+    // Bàn phím trên cây thư mục (kiểu IntelliJ)
+    filesEl.addEventListener('keydown', (e) => this.onTreeKey(e));
+    // Quay lại cửa sổ: trạng thái Git có thể đã đổi từ công cụ khác
+    window.addEventListener('focus', () => {
+      if (this.active) this.scheduleGit(this.active, 0);
+    });
+    // Làm mới danh sách phiên của project đang chọn (để cập nhật tiêu đề phiên, phiên mới)
+    window.setInterval(() => {
+      if (document.visibilityState === 'visible' && this.active) void this.refreshSessions(this.active);
+    }, POLL_MS);
+  }
+
+  // ---------- Lưu trạng thái ----------
+
+  private readStore(): Persisted {
+    const empty: Persisted = { roots: [], active: null, tabs: {}, ai: {}, recent: {}, terms: {} };
+    try {
+      const raw = localStorage.getItem(STORE_KEY);
+      if (raw) return { ...empty, ...JSON.parse(raw) };
+      // Chuyển từ bản M1 (chỉ một project)
+      const recent: string[] = JSON.parse(localStorage.getItem('ge.recent') ?? '[]');
+      if (recent[0]) return { ...empty, roots: [recent[0]], active: recent[0] };
+    } catch {
+      // dữ liệu hỏng -> bắt đầu lại
+    }
+    return empty;
+  }
+
+  /** Lưu trạng thái ngay (gọi khi rời cửa sổ / đóng app để giữ vị trí con trỏ mới nhất). */
+  save() {
+    this.persist();
+  }
+
+  private persist() {
+    if (this.loading) return;
+    this.store.terms ??= {};
+    this.store.roots = this.projects.map((p) => p.root);
+    this.store.active = this.active?.root ?? null;
+    for (const p of this.projects) {
+      if (p.visited && !p.restoring) {
+        this.store.tabs[p.key] = this.editor.groupState(p.key);
+        this.store.terms[p.key] = this.shells.cwdsFor(p.key);
+      }
+    }
+    const keys = new Set(this.projects.map((p) => p.key));
+    for (const k of Object.keys(this.store.tabs)) if (!keys.has(k)) delete this.store.tabs[k];
+    for (const k of Object.keys(this.store.ai)) if (!keys.has(k)) delete this.store.ai[k];
+    for (const k of Object.keys(this.store.recent)) if (!keys.has(k)) delete this.store.recent[k];
+    for (const k of Object.keys(this.store.terms)) if (!keys.has(k)) delete this.store.terms[k];
+    localStorage.setItem(STORE_KEY, JSON.stringify(this.store));
+  }
+
+  /** Mở lại các project của lần chạy trước. */
+  async load() {
+    const { roots, active } = this.store;
+    this.loading = true;
+    for (const r of roots) await this.add(r, false);
+    this.loading = false;
+    const target = this.projects.find((p) => p.key === pathKey(active ?? '')) ?? this.projects[0];
+    if (target) await this.activate(target);
+    else this.noProject();
+  }
+
+  private noProject() {
+    this.editor.setGroup('', false);
+    this.shells.setProject('');
+    this.ai.setProject('');
+    this.hooks.renderAiPlaceholder(null);
+    this.hooks.onAiChange(null);
+    this.hooks.onActiveChange(null);
+  }
+
+  // ---------- Thêm / chọn / đóng project ----------
+
+  find(root: string) {
+    const k = pathKey(root);
+    return this.projects.find((p) => p.key === k);
+  }
+
+  /** Project chứa đường dẫn (project có gốc dài nhất nếu lồng nhau). */
+  projectOf(path: string) {
+    const k = pathKey(path);
+    return this.projects
+      .filter((p) => k === p.key || k.startsWith(p.key + '\\'))
+      .sort((a, b) => b.key.length - a.key.length)[0];
+  }
+
+  /** Phiên AI gần nhất của project (để gợi ý tiếp tục). */
+  lastSession(p: Project): SessionInfo | undefined {
+    const id = this.store.ai[p.key];
+    return (id && p.sessions.find((s) => s.id === id)) || p.sessions[0];
+  }
+
+  async add(root: string, activate = true): Promise<Project> {
+    const existing = this.find(root);
+    if (existing) {
+      if (activate) await this.activate(existing);
+      return existing;
+    }
+    const key = pathKey(root);
+    const p: Project = {
+      root,
+      key,
+      name: basename(root),
+      tree: null!,
+      filesHeader: el('div', 'project-header'),
+      filesBody: el('div', 'project-body'),
+      agentsHeader: el('div', 'project-header'),
+      agentsBody: el('div', 'project-body agent-list'),
+      collapsed: true,
+      sessions: [],
+      sessionsLoaded: false,
+      showAllSessions: false,
+      visited: false,
+      restoring: false,
+      files: null,
+      gitBranch: null,
+      gitRunning: false,
+    };
+    p.tree = new FileTree(p.filesBody, {
+      onOpenFile: (path) => void this.openFile(p, path),
+      onContextMenu: (entry, x, y) => this.treeMenu(p, entry, x, y),
+      onMove: (from, toDir) => void this.moveEntry(p, from, toDir),
+    });
+    p.tree.showIgnored = this.showIgnored;
+
+    this.buildHeader(p, 'files');
+    this.buildHeader(p, 'agents');
+    const fs = el('section', 'project-section');
+    fs.append(p.filesHeader, p.filesBody);
+    const as = el('section', 'project-section');
+    as.append(p.agentsHeader, p.agentsBody);
+    this.filesEl.append(fs);
+    this.agentsEl.append(as);
+    this.projects.push(p);
+    this.syncLsp();
+    this.applyCollapsed(p);
+    this.renderAgents(p);
+
+    watchRoot(root, (b) => this.onFsBatch(p, b)).catch(() => {
+      // Thư mục không tồn tại: cây sẽ hiện lỗi đọc thư mục
+    });
+    pushRecent(root);
+    this.updateHeaders();
+    if (activate) await this.activate(p);
+    else this.persist();
+    return p;
+  }
+
+  async activate(p: Project, focus = true) {
+    if (this.active === p) {
+      if (p.collapsed) this.setCollapsed(p, false);
+      return;
+    }
+    this.active = p;
+    lsp.activeKey = p.key;
+    // Chỉ project đang chọn được mở ra trong sidebar
+    for (const x of this.projects) this.setCollapsed(x, x !== p);
+
+    this.editor.setGroup(p.key, false);
+    this.shells.setProject(p.key);
+    this.ai.setProject(p.key, focus);
+    // Lần đầu chọn project sau khi khởi động: mở lại terminal ở đúng thư mục cũ (shell mới)
+    if (!p.visited) {
+      for (const cwd of this.store.terms?.[p.key] ?? []) void this.shells.create(p.key, cwd, { focus: false });
+    }
+    if (this.shells.countFor(p.key) === 0) this.hooks.setTerminalVisible(false);
+    for (const x of this.projects) x.tree.setActive(x === p ? this.editor.activePath : null);
+    this.updateHeaders();
+    this.hooks.renderAiPlaceholder(p);
+    this.renderAiHeader();
+    this.hooks.onActiveChange(p);
+    this.hooks.onGitBranch(p.gitBranch);
+    void this.refreshSessions(p);
+    this.scheduleGit(p, 0);
+
+    if (!p.visited) {
+      p.visited = true;
+      const saved = this.store.tabs[p.key];
+      if (saved?.paths.length) {
+        p.restoring = true;
+        const views = saved.views ?? {};
+        for (const path of saved.paths) {
+          await this.editor.open(path, { quiet: true, focus: false, viewState: views[path] });
+        }
+        if (saved.active && this.active === p) await this.editor.open(saved.active, { quiet: true, focus: false });
+        p.restoring = false;
+      }
+    }
+    if (this.mode !== 'commit') (this.mode === 'files' ? p.filesHeader : p.agentsHeader).scrollIntoView({ block: 'nearest' });
+    this.persist();
+  }
+
+  async openFile(p: Project, path: string, at?: number | Target) {
+    await this.activate(p, false);
+    await this.editor.open(path, typeof at === 'number' ? { line: at } : { at });
+    // Chuyển sang editor sau khi file đã mở (mở lỗi -> không có tab thì showView tự giữ khung AI)
+    this.hooks.showView('editor');
+  }
+
+  /** Mở file theo đường dẫn bất kỳ: tự chuyển sang project chứa nó. */
+  async openPath(path: string, at?: number | Target) {
+    const p = this.projectOf(path);
+    if (p) await this.openFile(p, path, at);
+    else {
+      await this.editor.open(path, typeof at === 'number' ? { line: at } : { at });
+      this.hooks.showView('editor');
+    }
+  }
+
+  /** Mở file thành tab nền (không chuyển tab) để nhận chỉnh sửa từ LSP; chỉ trong project đang chọn. */
+  async openForEdit(path: string) {
+    if (!this.active || this.projectOf(path) !== this.active) return null;
+    await this.editor.open(path, { background: true, focus: false, quiet: true });
+    return this.editor.modelFor(path);
+  }
+
+  private syncLsp() {
+    lsp.setProjects(this.projects.map((p) => ({ key: p.key, root: p.root })));
+  }
+
+  async close(p: Project) {
+    const runningAi = this.ai.runningAgents(p.key).size;
+    if (runningAi) {
+      const ok = await choose(
+        'Đóng project',
+        `"${p.name}" còn ${runningAi} phiên Claude đang chạy. Đóng project sẽ dừng các phiên này.`,
+        [
+          { label: 'Đóng project', value: true, primary: true },
+          { label: 'Huỷ', value: false },
+        ],
+        false,
+      );
+      if (!ok) return;
+    }
+    if (!(await this.editor.closeGroup(p.key))) return;
+    this.shells.closeProject(p.key);
+    this.ai.closeProject(p.key);
+    void unwatchRoot(p.root);
+    p.filesHeader.parentElement?.remove();
+    p.agentsHeader.parentElement?.remove();
+    const idx = this.projects.indexOf(p);
+    this.projects.splice(idx, 1);
+    this.syncLsp();
+    if (this.active === p) {
+      this.active = null;
+      const next = this.projects[idx] ?? this.projects[idx - 1];
+      if (next) await this.activate(next);
+      else this.noProject();
+    }
+    this.updateHeaders();
+    this.persist();
+  }
+
+  // ---------- Tiêu đề project (dùng chung cho 2 chế độ) ----------
+
+  private buildHeader(p: Project, mode: SidebarMode) {
+    const h = mode === 'files' ? p.filesHeader : p.agentsHeader;
+    h.title = p.root;
+    const twist = el('span', 'twist');
+    twist.innerHTML = '<i class="codicon codicon-chevron-right"></i>';
+    const name = el('span', 'project-name', p.name);
+    const branch = el('span', 'project-branch');
+    branch.style.display = 'none';
+    branch.onclick = (e) => {
+      e.stopPropagation();
+      const r = branch.getBoundingClientRect();
+      this.hooks.onBranchClick(p, r.left, r.bottom + 2);
+    };
+    const badges = el('span', 'project-badges');
+    const actions = el('span', 'project-actions');
+
+    const btn = (icon: string, title: string, fn: () => void) => {
+      const b = el('button');
+      b.title = title;
+      b.innerHTML = `<i class="codicon codicon-${icon}"></i>`;
+      b.onclick = (e) => {
+        e.stopPropagation();
+        fn();
+      };
+      actions.append(b);
+    };
+    btn('sparkle', 'Phiên Claude mới', () => void this.newAgentSession(p));
+    if (mode === 'files') btn('terminal', 'Terminal mới', () => void this.newTerminal(p));
+    else btn('refresh', 'Làm mới danh sách phiên', () => void this.refreshSessions(p));
+    btn('close', 'Đóng project', () => void this.close(p));
+
+    h.append(twist, name, branch, badges, actions);
+    h.addEventListener('click', () => {
+      if (this.active !== p) void this.activate(p);
+      else this.setCollapsed(p, !p.collapsed);
+    });
+    h.addEventListener('contextmenu', (e) => {
+      e.preventDefault();
+      showMenu(e.clientX, e.clientY, [
+        { label: 'Phiên Claude mới', action: () => void this.newAgentSession(p) },
+        { label: 'Terminal mới', action: () => void this.newTerminal(p) },
+        { label: 'Sao chép đường dẫn', action: () => void navigator.clipboard.writeText(p.root) },
+        { label: 'Đóng project', action: () => void this.close(p) },
+      ]);
+    });
+  }
+
+  private setCollapsed(p: Project, collapsed: boolean) {
+    if (p.collapsed === collapsed) return;
+    p.collapsed = collapsed;
+    if (!collapsed && !p.tree.loadedOnce) void p.tree.setRoot(p.root);
+    this.applyCollapsed(p);
+  }
+
+  private applyCollapsed(p: Project) {
+    for (const [h, body] of [
+      [p.filesHeader, p.filesBody],
+      [p.agentsHeader, p.agentsBody],
+    ] as const) {
+      body.style.display = p.collapsed ? 'none' : '';
+      h.querySelector('.twist i')!.className = `codicon codicon-chevron-${p.collapsed ? 'right' : 'down'}`;
+    }
+  }
+
+  /** Nhãn nhánh Git ở tiêu đề project: tên nhánh, ↓ chậm so với remote, ↑ chưa push. */
+  private renderBranch(p: Project) {
+    const info = p.git;
+    for (const h of [p.filesHeader, p.agentsHeader]) {
+      const b = h.querySelector<HTMLElement>('.project-branch')!;
+      if (!info?.branch) {
+        b.style.display = 'none';
+        continue;
+      }
+      b.style.display = '';
+      b.innerHTML = '<i class="codicon codicon-git-branch"></i>';
+      b.append(el('span', 'project-branch-name', info.branch));
+      if (info.behind) b.append(el('span', 'behind', `↓${info.behind}`));
+      if (info.ahead) b.append(el('span', 'ahead', `↑${info.ahead}`));
+      b.title =
+        `Nhánh ${info.branch}` +
+        (info.behind ? `\nChậm ${info.behind} commit so với remote — Update Project (Ctrl+T) để kéo về` : '') +
+        (info.ahead ? `\nCó ${info.ahead} commit chưa push` : '') +
+        '\nBấm: Update nhánh / Checkout, Nhánh mới, Push';
+    }
+  }
+
+  /** Cập nhật đánh dấu project đang chọn và các huy hiệu (file chưa lưu, agent đang chạy). */
+  updateHeaders() {
+    let totalAgents = 0;
+    for (const p of this.projects) {
+      const dirty = this.editor.dirtyCount(p.key);
+      const agents = this.ai.runningAgents(p.key).size;
+      totalAgents += agents;
+      for (const h of [p.filesHeader, p.agentsHeader]) {
+        h.classList.toggle('active', p === this.active);
+        const b = h.querySelector('.project-badges')!;
+        b.replaceChildren();
+        if (agents) {
+          const s = el('span', 'badge-agents', `✳ ${agents}`);
+          s.title = `${agents} phiên Claude đang chạy`;
+          b.append(s);
+        }
+        if (dirty) {
+          const s = el('span', 'badge-dirty', `● ${dirty}`);
+          s.title = `${dirty} file chưa lưu`;
+          b.append(s);
+        }
+      }
+    }
+    this.hooks.onAgentsRunningChange(totalAgents);
+  }
+
+  // ---------- Sự kiện từ editor / terminal ----------
+
+  onTabsChange(groupKey: string) {
+    if (this.projects.some((p) => p.key === groupKey)) {
+      this.updateHeaders();
+      this.persist();
+    }
+  }
+
+  onActiveFile(path: string | null) {
+    const p = this.active;
+    if (!p) return;
+    p.tree.setActive(path);
+    if (path && !p.restoring) {
+      // Ghi nhận cho Recent Files
+      const k = pathKey(path);
+      const list = (this.store.recent[p.key] ?? []).filter((x) => pathKey(x) !== k);
+      list.unshift(path);
+      this.store.recent[p.key] = list.slice(0, MAX_RECENT_FILES);
+      this.persist();
+    }
+  }
+
+  onTerminalsChange() {
+    this.updateHeaders();
+    this.renderAiHeader();
+    if (this.active) this.renderAgents(this.active);
+  }
+
+  private onFsBatch(p: Project, batch: FsBatch) {
+    lsp.onFsBatch(p.key, batch);
+    if (batch.paths.length || batch.overflow) {
+      p.files = null; // danh sách file cho Go to File cần tải lại
+      this.scheduleGit(p, 400);
+    } else if (batch.git) {
+      // Commit / checkout / add từ terminal hoặc AI
+      this.scheduleGit(p, 200);
+    }
+    if (p.tree.loadedOnce) p.tree.onFsBatch(batch);
+    const paths = batch.overflow
+      ? this.editor.allOpenPaths().filter((x) => this.projectOf(x) === p)
+      : batch.paths;
+    for (const path of paths) void this.editor.onDiskChanged(path);
+  }
+
+  // ---------- Cây thư mục ----------
+
+  setShowIgnored(v: boolean) {
+    this.showIgnored = v;
+    for (const p of this.projects) {
+      p.tree.showIgnored = v;
+      if (p.tree.loadedOnce) void p.tree.refresh();
+    }
+  }
+
+  refreshTrees() {
+    for (const p of this.projects) if (p.tree.loadedOnce) void p.tree.refresh();
+  }
+
+  collapseAllTrees() {
+    for (const p of this.projects) if (p.tree.loadedOnce) p.tree.collapseAll();
+  }
+
+  private treeMenu(p: Project, entry: TreeEntry | null, x: number, y: number) {
+    const target = entry ?? { path: p.root, isDir: true };
+    const dir = target.isDir ? target.path : dirname(target.path);
+    const atRoot = pathKey(dir) === p.key;
+    const isRoot = pathKey(target.path) === p.key;
+    const items: MenuItem[] = [];
+    if (!target.isDir) items.push({ label: 'Mở trong editor', hint: 'F4', action: () => void this.openFile(p, target.path) });
+    items.push(
+      { label: 'File mới…', hint: 'Alt+Insert', action: () => void this.newEntry(p, dir, false), separator: !target.isDir },
+      { label: 'Thư mục mới…', action: () => void this.newEntry(p, dir, true) },
+    );
+    if (!isRoot) {
+      items.push(
+        { label: 'Đổi tên…', hint: 'F2', action: () => void this.renameEntry(p, target), separator: true },
+        { label: 'Xoá', hint: 'Delete', action: () => void this.deleteEntry(p, target) },
+      );
+    }
+    items.push({ label: 'Mở terminal tại đây', action: () => void this.newTerminal(p, dir), separator: true });
+    if (atRoot) {
+      items.push({ label: 'Phiên Claude mới', action: () => void this.newAgentSession(p) });
+    } else {
+      // Phiên ở thư mục con được Claude lưu theo thư mục đó -> chạy trong terminal thường
+      items.push({ label: 'Chạy Claude Code tại đây (terminal)', action: () => void this.newTerminal(p, dir, 'claude') });
+    }
+    items.push(
+      { label: 'Sao chép đường dẫn', hint: 'Ctrl+Shift+C', action: () => void navigator.clipboard.writeText(target.path), separator: true },
+      {
+        label: 'Sao chép đường dẫn tương đối',
+        action: () => void navigator.clipboard.writeText(relative(p.root, target.path) || '.'),
+      },
+    );
+    showMenu(x, y, items);
+  }
+
+  /** Phím trên cây thư mục: điều hướng + thao tác file kiểu IntelliJ. */
+  private onTreeKey(e: KeyboardEvent) {
+    const p = this.active;
+    if (!p || p.collapsed) return;
+    let handled = p.tree.handleKey(e);
+    const sel = p.tree.selected;
+    if (!handled) {
+      handled = true;
+      const dirOfSel = sel ? (sel.isDir ? sel.path : dirname(sel.path)) : p.root;
+      if (e.key === 'Delete' && sel) void this.deleteEntry(p, sel);
+      else if (((e.key === 'F2' && !e.shiftKey) || (e.key === 'F6' && e.shiftKey)) && sel) void this.renameEntry(p, sel);
+      else if (e.key === 'Insert' && e.altKey) {
+        const r = (e.target as HTMLElement).getBoundingClientRect();
+        showMenu(r.left + 40, r.top + 40, [
+          { label: 'File mới…', action: () => void this.newEntry(p, dirOfSel, false) },
+          { label: 'Thư mục mới…', action: () => void this.newEntry(p, dirOfSel, true) },
+        ]);
+      } else if (e.ctrlKey && e.shiftKey && e.key.toLowerCase() === 'c' && sel) {
+        void navigator.clipboard.writeText(sel.path);
+        toast('Đã sao chép đường dẫn');
+      } else handled = false;
+    }
+    if (handled) {
+      e.preventDefault();
+      e.stopPropagation();
+    }
+  }
+
+  // ---------- Thao tác file ----------
+
+  private async newEntry(p: Project, dir: string, isDir: boolean) {
+    const name = await promptText(isDir ? 'Thư mục mới' : 'File mới (có thể gồm thư mục con: a/b/c.ts)');
+    if (!name) return;
+    const path = dir.replace(/[\\/]+$/, '') + '\\' + name.replace(/\//g, '\\');
+    try {
+      await (isDir ? createDir(path) : createFile(path));
+    } catch (e) {
+      toast(String(e), 'error');
+      return;
+    }
+    p.files = null;
+    // Đợi watcher làm mới cây rồi chọn mục mới
+    window.setTimeout(() => void p.tree.reveal(path), 400);
+    if (!isDir) await this.openFile(p, path);
+  }
+
+  /** Trả về đường dẫn mới nếu đổi tên thành công. */
+  private async renameEntry(p: Project, entry: TreeEntry): Promise<string | null> {
+    const old = basename(entry.path);
+    const dot = old.lastIndexOf('.');
+    const name = await promptText('Đổi tên', old, !entry.isDir && dot > 0 ? dot : undefined);
+    if (!name || name === old) return null;
+    const to = dirname(entry.path).replace(/[\\/]+$/, '') + '\\' + name;
+    return (await this.doMove(p, entry.path, to)) ? to : null;
+  }
+
+  private async moveEntry(p: Project, from: string, toDir: string) {
+    await this.doMove(p, from, toDir.replace(/[\\/]+$/, '') + '\\' + basename(from));
+  }
+
+  private async doMove(p: Project, from: string, to: string) {
+    try {
+      await renamePath(from, to);
+    } catch (e) {
+      toast(String(e), 'error');
+      return false;
+    }
+    p.files = null;
+    this.editor.renamePath(from, to);
+    window.setTimeout(() => void p.tree.reveal(to), 400);
+    return true;
+  }
+
+  private async deleteEntry(p: Project, entry: TreeEntry): Promise<boolean> {
+    const ok = await choose(
+      'Xoá',
+      `Chuyển ${entry.isDir ? 'thư mục' : 'file'} "${basename(entry.path)}" vào Thùng rác?`,
+      [
+        { label: 'Xoá', value: true, primary: true },
+        { label: 'Huỷ', value: false },
+      ],
+      false,
+    );
+    if (!ok) return false;
+    try {
+      await deletePath(entry.path);
+    } catch (e) {
+      toast(String(e), 'error');
+      return false;
+    }
+    p.files = null;
+    await this.editor.pathDeleted(entry.path);
+    return true;
+  }
+
+  /** Đổi tên file (dùng từ tab Commit). Trả về đường dẫn mới, null nếu huỷ / lỗi. */
+  async renameFile(path: string) {
+    const p = this.projectOf(path) ?? this.active;
+    return p ? this.renameEntry(p, { path, isDir: false }) : null;
+  }
+
+  /** Xoá file vào Thùng rác (dùng từ tab Commit). */
+  async deleteFile(path: string) {
+    const p = this.projectOf(path) ?? this.active;
+    return p ? this.deleteEntry(p, { path, isDir: false }) : false;
+  }
+
+  /** Chọn file đang mở trên cây thư mục (Alt+F1). */
+  async revealActiveFile() {
+    const p = this.active;
+    const path = this.editor.activePath;
+    if (!p || !path) return;
+    if (p.collapsed) this.setCollapsed(p, false);
+    await p.tree.reveal(path);
+  }
+
+  // ---------- Git ----------
+
+  /** Lên lịch cập nhật trạng thái Git (gom nhiều lần gọi gần nhau). */
+  private scheduleGit(p: Project, delay: number) {
+    window.clearTimeout(p.gitTimer);
+    p.gitTimer = window.setTimeout(() => void this.refreshGit(p), delay);
+  }
+
+  /** Đọc lại trạng thái Git ngay (sau commit / push). */
+  async refreshGitNow(p: Project) {
+    window.clearTimeout(p.gitTimer);
+    await this.refreshGit(p);
+  }
+
+  private async refreshGit(p: Project) {
+    if (p.gitRunning) {
+      this.scheduleGit(p, 300);
+      return;
+    }
+    p.gitRunning = true;
+    try {
+      const info = await gitInfo(p.root);
+      p.git = info;
+      p.gitBranch = info?.branch ?? null;
+      p.tree.setGitStatus(info?.files ?? []);
+      this.renderBranch(p);
+      if (p === this.active) this.hooks.onGitBranch(p.gitBranch);
+      this.hooks.onGitInfo(p);
+    } catch {
+      // git lỗi: bỏ qua
+    } finally {
+      p.gitRunning = false;
+    }
+  }
+
+  // ---------- Go to File / Recent Files ----------
+
+  /** Go to File (Ctrl+Shift+N / Shift hai lần): tìm file theo tên trong project đang chọn. */
+  async goToFile() {
+    const p = this.active;
+    if (!p) return;
+    const picker = quickPick<string>({
+      title: `Go to File — ${p.name}`,
+      placeholder: 'Tên file (có thể thêm :dòng, hoặc dùng a/b để khớp theo đường dẫn)',
+      items: (query) => {
+        if (!p.files) return [];
+        const [q] = splitLine(query);
+        if (!q.trim()) return this.recentItems(p, '');
+        return searchFiles(p.files, q).map((h) => ({
+          name: basename(h.rel),
+          namePos: h.namePos,
+          detail: dirname(h.rel) === h.rel ? '' : dirname(h.rel),
+          // Khớp theo đường dẫn: tô trên phần thư mục (bỏ phần tên)
+          detailPos: h.pathPos.filter((i) => i < h.rel.length - basename(h.rel).length - 1),
+          data: p.root.replace(/[\\/]+$/, '') + '\\' + h.rel,
+        }));
+      },
+      onPick: (item, query) => void this.openFile(p, item.data, splitLine(query)[1]),
+    });
+    if (!p.files) {
+      try {
+        p.files = await listFiles(p.root);
+      } catch (e) {
+        toast(String(e), 'error');
+        p.files = [];
+      }
+      picker.refresh();
+    }
+  }
+
+  /** Recent Files (Ctrl+E). */
+  recentFiles() {
+    const p = this.active;
+    if (!p) return;
+    quickPick<string>({
+      title: `Recent Files — ${p.name}`,
+      placeholder: 'Lọc theo tên',
+      items: (query) => this.recentItems(p, query),
+      onPick: (item) => void this.openFile(p, item.data),
+      // Như WebStorm: chọn sẵn file trước đó (file đầu danh sách là file đang mở)
+      initialIndex: (items) => {
+        const cur = this.editor.activePath;
+        return cur && items[0] && pathKey(items[0].data) === pathKey(cur) ? 1 : 0;
+      },
+    });
+  }
+
+  private recentItems(p: Project, query: string) {
+    const list = this.store.recent[p.key] ?? [];
+    const out = [];
+    for (const path of list) {
+      const name = basename(path);
+      const m = fuzzy(query.trim(), name);
+      if (!m) continue;
+      const rel = relative(p.root, path);
+      out.push({ name, namePos: m.positions, detail: dirname(rel) === rel ? '' : dirname(rel), data: path, score: m.score });
+    }
+    if (query.trim()) out.sort((a, b) => b.score - a.score);
+    return out;
+  }
+
+  // ---------- Terminal thường (panel dưới) ----------
+
+  async newTerminal(p: Project | null = this.active, cwd?: string, command?: string) {
+    if (!p) {
+      toast('Hãy mở một project trước');
+      return;
+    }
+    await this.activate(p, false);
+    this.hooks.setTerminalVisible(true);
+    await this.shells.create(p.key, cwd ?? p.root, { command });
+  }
+
+  // ---------- Phiên AI (khung chính) ----------
+
+  async newAgentSession(p: Project | null = this.active) {
+    if (!p) {
+      toast('Hãy mở một project trước');
+      return;
+    }
+    await this.activate(p, false);
+    this.hooks.showView('ai');
+    const id = crypto.randomUUID();
+    this.store.ai[p.key] = id;
+    this.persist();
+    await this.ai.create(p.key, p.root, {
+      command: `claude --session-id ${id}`,
+      agentId: id,
+      title: 'Phiên Claude mới',
+    });
+    this.renderAgents(p);
+  }
+
+  /** Đưa một phiên lên khung AI chính (tiếp tục phiên nếu chưa chạy). */
+  async openSession(p: Project, s: SessionInfo) {
+    await this.activate(p, false);
+    this.hooks.showView('ai');
+    this.store.ai[p.key] = s.id;
+    this.persist();
+    if (!this.ai.activateAgent(p.key, s.id)) {
+      await this.ai.create(p.key, p.root, {
+        command: `claude --resume ${s.id}`,
+        agentId: s.id,
+        title: s.title,
+      });
+    }
+    this.renderAiHeader();
+    this.renderAgents(p);
+  }
+
+  /** Dừng phiên đang hiển thị trong khung AI. */
+  async stopCurrentSession() {
+    const p = this.active;
+    const s = p && this.ai.activeFor(p.key);
+    if (!p || !s) return;
+    if (!s.exited) {
+      const ok = await choose(
+        'Dừng phiên Claude',
+        'Dừng phiên đang hiển thị? Lịch sử hội thoại vẫn được lưu, có thể tiếp tục lại sau.',
+        [
+          { label: 'Dừng phiên', value: true, primary: true },
+          { label: 'Huỷ', value: false },
+        ],
+        false,
+      );
+      if (!ok) return;
+    }
+    this.ai.close(s);
+  }
+
+  focusAi() {
+    this.hooks.showView('ai');
+    if (this.active && this.ai.activeFor(this.active.key)) this.ai.focus();
+  }
+
+  private sessionTitle(p: Project, id: string | null) {
+    if (!id) return 'Claude Code';
+    return p.sessions.find((s) => s.id === id)?.title ?? 'Phiên Claude mới';
+  }
+
+  private renderAiHeader() {
+    const p = this.active;
+    const s = p && this.ai.activeFor(p.key);
+    this.hooks.onAiChange(p && s ? this.sessionTitle(p, s.agentId) : null);
+    if (p && !s) this.hooks.renderAiPlaceholder(p);
+  }
+
+  setMode(mode: SidebarMode) {
+    this.mode = mode;
+    if (mode === 'agents' && this.active) void this.refreshSessions(this.active);
+    if (mode === 'commit' && this.active) this.scheduleGit(this.active, 0);
+    const p = this.active;
+    if (p && mode !== 'commit') (mode === 'files' ? p.filesHeader : p.agentsHeader).scrollIntoView({ block: 'nearest' });
+  }
+
+  async refreshAllSessions() {
+    await Promise.all(this.projects.filter((p) => !p.collapsed).map((p) => this.refreshSessions(p)));
+  }
+
+  async refreshSessions(p: Project) {
+    try {
+      p.sessions = await listClaudeSessions(p.root);
+    } catch (e) {
+      p.sessions = [];
+      toast(String(e), 'error');
+    }
+    p.sessionsLoaded = true;
+    for (const s of p.sessions) this.ai.setAgentTitle(p.key, s.id, s.title);
+    this.renderAgents(p);
+    if (p === this.active) this.renderAiHeader();
+  }
+
+  private renderAgents(p: Project) {
+    const body = p.agentsBody;
+    const running = this.ai.runningAgents(p.key);
+    const current = this.ai.activeFor(p.key)?.agentId ?? null;
+    const rows: HTMLElement[] = [];
+
+    const newRow = el('div', 'agent-row agent-new');
+    newRow.innerHTML = '<i class="codicon codicon-add"></i>';
+    newRow.append(el('span', 'agent-title', 'Phiên Claude mới'));
+    newRow.onclick = () => void this.newAgentSession(p);
+    rows.push(newRow);
+
+    const mark = (row: HTMLElement, id: string) => {
+      if (running.has(id)) row.classList.add('running');
+      if (id === current) row.classList.add('current');
+    };
+
+    // Phiên vừa tạo nhưng chưa có tin nhắn (Claude chưa ghi file)
+    const known = new Set(p.sessions.map((s) => s.id));
+    for (const id of running) {
+      if (known.has(id)) continue;
+      const row = el('div', 'agent-row');
+      mark(row, id);
+      row.append(el('span', 'agent-dot'), el('span', 'agent-title', 'Phiên mới (chưa có tin nhắn)'));
+      row.onclick = async () => {
+        await this.activate(p, false);
+        this.hooks.showView('ai');
+        this.ai.activateAgent(p.key, id);
+        this.renderAiHeader();
+        this.renderAgents(p);
+      };
+      rows.push(row);
+    }
+
+    if (!p.sessionsLoaded) {
+      rows.push(el('div', 'agent-empty', 'Đang tải…'));
+    } else if (!p.sessions.length && !running.size) {
+      rows.push(el('div', 'agent-empty', 'Chưa có phiên nào'));
+    }
+
+    const shown = p.showAllSessions ? p.sessions : p.sessions.slice(0, SESSIONS_SHOWN);
+    for (const s of shown) {
+      const row = el('div', 'agent-row');
+      mark(row, s.id);
+      row.title = `${s.title}\n\n${s.firstPrompt}\n\n${s.id}${s.gitBranch ? `\nNhánh: ${s.gitBranch}` : ''}`;
+      row.append(el('span', 'agent-dot'), el('span', 'agent-title', s.title), el('span', 'agent-time', timeAgo(s.updated)));
+      row.onclick = () => void this.openSession(p, s);
+      row.addEventListener('contextmenu', (e) => {
+        e.preventDefault();
+        showMenu(e.clientX, e.clientY, [
+          { label: running.has(s.id) ? 'Hiển thị phiên' : 'Tiếp tục phiên', action: () => void this.openSession(p, s) },
+          { label: 'Sao chép session ID', action: () => void navigator.clipboard.writeText(s.id) },
+          { label: 'Sao chép lệnh resume', action: () => void navigator.clipboard.writeText(`claude --resume ${s.id}`) },
+        ]);
+      });
+      rows.push(row);
+    }
+    if (p.sessions.length > SESSIONS_SHOWN) {
+      const more = el(
+        'div',
+        'agent-more',
+        p.showAllSessions ? 'Thu gọn' : `Xem thêm ${p.sessions.length - SESSIONS_SHOWN} phiên`,
+      );
+      more.onclick = () => {
+        p.showAllSessions = !p.showAllSessions;
+        this.renderAgents(p);
+      };
+      rows.push(more);
+    }
+    body.replaceChildren(...rows);
+  }
+}
+
+// ---------- Tiện ích ----------
+
+const RECENT_KEY = 'ge.recent';
+
+export function recentProjects(): string[] {
+  try {
+    return JSON.parse(localStorage.getItem(RECENT_KEY) ?? '[]');
+  } catch {
+    return [];
+  }
+}
+
+function pushRecent(path: string) {
+  const list = recentProjects().filter((p) => pathKey(p) !== pathKey(path));
+  list.unshift(path);
+  localStorage.setItem(RECENT_KEY, JSON.stringify(list.slice(0, 12)));
+}
+
+export function timeAgo(ms: number) {
+  const s = Math.max(0, (Date.now() - ms) / 1000);
+  if (s < 60) return 'vừa xong';
+  if (s < 3600) return `${Math.floor(s / 60)} phút`;
+  if (s < 86400) return `${Math.floor(s / 3600)} giờ`;
+  if (s < 86400 * 7) return `${Math.floor(s / 86400)} ngày`;
+  return new Date(ms).toLocaleDateString('vi-VN', { day: '2-digit', month: '2-digit' });
+}

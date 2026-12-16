@@ -1,0 +1,197 @@
+//! Đọc thư mục, đọc / ghi file.
+
+use serde::Serialize;
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+
+const MAX_FILE_SIZE: u64 = 50 * 1024 * 1024;
+const UTF8_BOM: &[u8] = &[0xEF, 0xBB, 0xBF];
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DirEntry {
+    name: String,
+    path: String,
+    is_dir: bool,
+    /// File/thư mục bị `.gitignore` loại trừ
+    ignored: bool,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FileContent {
+    content: String,
+    bom: bool,
+}
+
+/// Tập các mục con trực tiếp của `dir` KHÔNG bị gitignore loại trừ.
+fn not_ignored_children(dir: &Path) -> HashSet<PathBuf> {
+    ignore::WalkBuilder::new(dir)
+        .max_depth(Some(1))
+        .hidden(false)
+        .parents(true)
+        .git_ignore(true)
+        .git_global(true)
+        .git_exclude(true)
+        .require_git(false)
+        .build()
+        .filter_map(Result::ok)
+        .filter(|e| e.depth() == 1)
+        .map(|e| e.into_path())
+        .collect()
+}
+
+fn read_dir_sync(path: &str, show_ignored: bool) -> Result<Vec<DirEntry>, String> {
+    let dir = Path::new(path);
+    let allowed = not_ignored_children(dir);
+    let mut out = Vec::new();
+
+    for entry in std::fs::read_dir(dir).map_err(|e| format!("Không đọc được thư mục: {e}"))? {
+        let Ok(entry) = entry else { continue };
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name == ".git" {
+            continue;
+        }
+        let p = entry.path();
+        let ignored = !allowed.contains(&p);
+        if ignored && !show_ignored {
+            continue;
+        }
+        // metadata() đi theo symlink / junction
+        let is_dir = std::fs::metadata(&p).map(|m| m.is_dir()).unwrap_or(false);
+        out.push(DirEntry { name, path: p.to_string_lossy().into_owned(), is_dir, ignored });
+    }
+
+    out.sort_by(|a, b| {
+        b.is_dir
+            .cmp(&a.is_dir)
+            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+    });
+    Ok(out)
+}
+
+#[tauri::command]
+pub async fn read_dir(path: String, show_ignored: bool) -> Result<Vec<DirEntry>, String> {
+    tauri::async_runtime::spawn_blocking(move || read_dir_sync(&path, show_ignored))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn read_file(path: String) -> Result<FileContent, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let meta = std::fs::metadata(&path).map_err(|e| format!("Không đọc được file: {e}"))?;
+        if meta.len() > MAX_FILE_SIZE {
+            return Err(format!("File quá lớn ({} MB)", meta.len() / 1024 / 1024));
+        }
+        let mut bytes = std::fs::read(&path).map_err(|e| format!("Không đọc được file: {e}"))?;
+        if bytes.iter().take(8000).any(|&b| b == 0) {
+            return Err("File nhị phân, không mở được trong editor".into());
+        }
+        let bom = bytes.starts_with(UTF8_BOM);
+        if bom {
+            bytes.drain(..3);
+        }
+        let content =
+            String::from_utf8(bytes).map_err(|_| "File không phải UTF-8, chưa hỗ trợ".to_string())?;
+        Ok(FileContent { content, bom })
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// Tạo file rỗng (lỗi nếu đã tồn tại).
+#[tauri::command]
+pub fn create_file(path: String) -> Result<(), String> {
+    if let Some(parent) = Path::new(&path).parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("Không tạo được thư mục: {e}"))?;
+    }
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&path)
+        .map(|_| ())
+        .map_err(|e| match e.kind() {
+            std::io::ErrorKind::AlreadyExists => "Đã có file / thư mục cùng tên".to_string(),
+            _ => format!("Không tạo được file: {e}"),
+        })
+}
+
+/// Tạo thư mục (lỗi nếu đã tồn tại).
+#[tauri::command]
+pub fn create_dir(path: String) -> Result<(), String> {
+    if Path::new(&path).exists() {
+        return Err("Đã có file / thư mục cùng tên".into());
+    }
+    std::fs::create_dir_all(&path).map_err(|e| format!("Không tạo được thư mục: {e}"))
+}
+
+/// Đổi tên / di chuyển (không ghi đè; cho phép đổi hoa-thường của cùng tên trên Windows).
+#[tauri::command]
+pub fn rename_path(from: String, to: String) -> Result<(), String> {
+    let same_ignoring_case = from.to_lowercase() == to.to_lowercase();
+    if Path::new(&to).exists() && !same_ignoring_case {
+        return Err("Đã có file / thư mục cùng tên ở đích".into());
+    }
+    if let Some(parent) = Path::new(&to).parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    std::fs::rename(&from, &to).map_err(|e| format!("Không đổi tên / di chuyển được: {e}"))
+}
+
+/// Xoá vào Thùng rác.
+#[tauri::command]
+pub async fn delete_path(path: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        trash::delete(&path).map_err(|e| format!("Không xoá được: {e}"))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+const MAX_LIST: usize = 200_000;
+
+/// Mọi file trong project (tôn trọng .gitignore), đường dẫn tương đối — dùng cho Go to File.
+#[tauri::command]
+pub async fn list_files(root: String) -> Result<Vec<String>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let base = PathBuf::from(&root);
+        let mut out = Vec::new();
+        let walker = ignore::WalkBuilder::new(&base)
+            .hidden(false)
+            .git_ignore(true)
+            .git_global(true)
+            .git_exclude(true)
+            .require_git(false)
+            .filter_entry(|e| e.file_name() != ".git")
+            .build();
+        for entry in walker.filter_map(Result::ok) {
+            if !entry.file_type().is_some_and(|t| t.is_file()) {
+                continue;
+            }
+            if let Ok(rel) = entry.path().strip_prefix(&base) {
+                out.push(rel.to_string_lossy().into_owned());
+                if out.len() >= MAX_LIST {
+                    break;
+                }
+            }
+        }
+        Ok(out)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn write_file(path: String, content: String, bom: bool) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut bytes = Vec::with_capacity(content.len() + 3);
+        if bom {
+            bytes.extend_from_slice(UTF8_BOM);
+        }
+        bytes.extend_from_slice(content.as_bytes());
+        std::fs::write(&path, bytes).map_err(|e| format!("Không lưu được file: {e}"))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}

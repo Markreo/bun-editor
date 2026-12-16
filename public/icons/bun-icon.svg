@@ -1,0 +1,54 @@
+<svg viewBox="0 0 1024 1024" width="1024" height="1024" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Icon tô bún: hai chiếc đũa làm dấu gạch chéo trong dấu code">
+<defs>
+<clipPath id="bun-tile"><rect width="1024" height="1024" rx="228"></rect></clipPath>
+<clipPath id="bun-body"><path d="M172 560 A340 270 0 0 0 852 560 Z"></path></clipPath>
+<clipPath id="bun-broth"><ellipse cx="512" cy="560" rx="312" ry="56"></ellipse></clipPath>
+</defs>
+<rect width="1024" height="1024" rx="228" fill="#2E2F31"></rect>
+<polygon points="0,1024 1024,0 1024,1024" fill="#FFFFFF" fill-opacity="0.05" clip-path="url(#bun-tile)"></polygon>
+<g fill="none" stroke-linecap="round" stroke-linejoin="round" stroke-width="44">
+<polyline points="380,226 300,300 380,374" stroke="#F3F5F8"></polyline>
+<polyline points="664,226 744,300 664,374" stroke="#F3F5F8"></polyline>
+</g>
+<path d="M430 818 L594 818 L581 862 Q578 870 569 870 L455 870 Q446 870 443 862 Z" fill="#C7C6BE"></path>
+<path d="M172 560 A340 270 0 0 0 512 830 L512 560 Z" fill="#FFFFFF"></path>
+<path d="M512 830 A340 270 0 0 0 852 560 L512 560 Z" fill="#E3E6EA"></path>
+<g clip-path="url(#bun-body)" fill="none">
+<path d="M170 642 A342 70 0 0 0 854 642" stroke="#266291" stroke-width="16"></path>
+<path d="M200 680 A312 64 0 0 0 824 680" stroke="#6188B2" stroke-width="6"></path>
+</g>
+<ellipse cx="512" cy="560" rx="340" ry="72" fill="#FFFFFF"></ellipse>
+<ellipse cx="512" cy="560" rx="312" ry="56" fill="#E36F50"></ellipse>
+<g clip-path="url(#bun-broth)" fill="none" stroke="#FFFFFF" stroke-width="9" stroke-linecap="round">
+<path d="M170 524 q20 -12 40 0 t40 0 t40 0 t40 0 t40 0 t40 0 t40 0 t40 0 t40 0 t40 0 t40 0 t40 0 t40 0 t40 0 t40 0 t40 0 t40 0"></path>
+<path d="M190 544 q20 -12 40 0 t40 0 t40 0 t40 0 t40 0 t40 0 t40 0 t40 0 t40 0 t40 0 t40 0 t40 0 t40 0 t40 0 t40 0 t40 0 t40 0"></path>
+<path d="M170 564 q20 -12 40 0 t40 0 t40 0 t40 0 t40 0 t40 0 t40 0 t40 0 t40 0 t40 0 t40 0 t40 0 t40 0 t40 0 t40 0 t40 0 t40 0"></path>
+<path d="M190 584 q20 -12 40 0 t40 0 t40 0 t40 0 t40 0 t40 0 t40 0 t40 0 t40 0 t40 0 t40 0 t40 0 t40 0 t40 0 t40 0 t40 0 t40 0"></path>
+<path d="M170 604 q20 -12 40 0 t40 0 t40 0 t40 0 t40 0 t40 0 t40 0 t40 0 t40 0 t40 0 t40 0 t40 0 t40 0 t40 0 t40 0 t40 0 t40 0"></path>
+</g>
+<g>
+<path d="M0 0 C20 -24 60 -24 84 0 C60 24 20 24 0 0 Z" fill="#447766" transform="translate(262 548) rotate(-22)"></path>
+<path d="M0 0 C20 -24 60 -24 84 0 C60 24 20 24 0 0 Z" fill="#52A19E" transform="translate(318 560) rotate(14)"></path>
+<path d="M0 0 C20 -24 60 -24 84 0 C60 24 20 24 0 0 Z" fill="#447766" transform="translate(236 580) rotate(-4) scale(0.8)"></path>
+<path d="M10 0 L74 0" stroke="#A8D1CD" stroke-width="4" stroke-linecap="round" transform="translate(262 548) rotate(-22)"></path>
+<path d="M10 0 L74 0" stroke="#A8D1CD" stroke-width="4" stroke-linecap="round" transform="translate(318 560) rotate(14)"></path>
+</g>
+<g fill="#FCEBE4" stroke="#EE293A" stroke-width="9">
+<circle cx="766" cy="546" r="16"></circle>
+<circle cx="736" cy="580" r="16"></circle>
+<circle cx="796" cy="580" r="14"></circle>
+</g>
+<g stroke-linejoin="round" stroke-width="6">
+<polygon points="555,163 585,177 456,444 440,436" fill="#EBBA6E" stroke="#EBBA6E"></polygon>
+<polygon points="609,171 639,185 514,444 498,436" fill="#E6AD56" stroke="#E6AD56"></polygon>
+</g>
+<g fill="#EE293A">
+<polygon points="548,180 577,193 558,232 531,221"></polygon>
+<polygon points="602,188 631,201 612,240 585,229"></polygon>
+</g>
+<g fill="none" stroke="#FFFFFF" stroke-width="9" stroke-linecap="round">
+<path d="M446 446 C434 474 458 498 444 536"></path>
+<path d="M474 446 C462 478 486 502 472 542"></path>
+<path d="M504 446 C494 476 516 502 502 546"></path>
+</g>
+</svg>

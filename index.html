@@ -1,0 +1,113 @@
+<!doctype html>
+<html lang="vi">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Bún Editor</title>
+    <link rel="icon" href="/icons/bun-icon-32.png" />
+  </head>
+  <body>
+    <div id="app">
+      <!-- Thanh tiêu đề tự vẽ (cửa sổ không viền) để liền màu với app -->
+      <header id="titlebar">
+        <img class="tb-icon" src="/icons/bun-icon-32.png" alt="" draggable="false" />
+        <button id="tb-project" class="tb-widget tb-project" title="Chọn project">
+          <span class="tb-avatar" id="tb-avatar">B</span><span id="tb-project-name">Bún Editor</span><i class="codicon codicon-chevron-down"></i>
+        </button>
+        <button id="tb-branch" class="tb-widget" title="Nhánh Git" style="display: none">
+          <i class="codicon codicon-git-branch"></i><span id="tb-branch-name"></span><span id="tb-branch-track" class="tb-track"></span><i class="codicon codicon-chevron-down"></i>
+        </button>
+        <div class="tb-drag"></div>
+        <div class="tb-controls">
+          <button id="tb-min" title="Thu nhỏ"><i class="codicon codicon-chrome-minimize"></i></button>
+          <button id="tb-max" title="Phóng to"><i class="codicon codicon-chrome-maximize"></i></button>
+          <button id="tb-close" class="tb-close" title="Đóng"><i class="codicon codicon-chrome-close"></i></button>
+        </div>
+      </header>
+      <div id="main">
+        <nav id="activitybar">
+          <button data-mode="files" title="Tệp (Ctrl+Shift+E)"><i class="codicon codicon-files"></i></button>
+          <button data-mode="agents" title="Agent session (Ctrl+Shift+A)">
+            <i class="codicon codicon-sparkle"></i><span id="agent-badge" class="activity-badge"></span>
+          </button>
+          <button data-mode="commit" title="Commit (Alt+0 / Ctrl+K)">
+            <i class="codicon codicon-git-commit"></i><span id="commit-badge" class="activity-badge"></span>
+          </button>
+          <!-- Nút công cụ ở đáy thanh (kiểu WebStorm) -->
+          <div class="activity-spacer"></div>
+          <button id="btn-git-toggle" class="activity-bottom" title="Git Log — ẩn / hiện (Alt+9)"><i class="codicon codicon-source-control"></i></button>
+          <button id="btn-term-toggle" class="activity-bottom" title="Terminal — ẩn / hiện (Alt+F12)"><i class="codicon codicon-terminal"></i></button>
+        </nav>
+        <!-- Cột giữa: hàng trên (sidebar + vùng làm việc), terminal rộng hết cỡ ở dưới -->
+        <div id="center">
+        <div id="upper">
+        <aside id="sidebar">
+          <div class="pane-header">
+            <span id="sidebar-title" class="pane-title">Project</span>
+            <div class="actions">
+              <button id="btn-open" title="Thêm project (Ctrl+O)"><i class="codicon codicon-new-folder"></i></button>
+              <button id="btn-ignored" class="files-only" title="Hiện/ẩn file bị .gitignore"><i class="codicon codicon-eye-closed"></i></button>
+              <button id="btn-new-branch" class="commit-only" title="Tạo nhánh mới"><i class="codicon codicon-git-branch-create"></i></button>
+              <button id="btn-update-project" title="Update Project (Ctrl+T): kéo code mới của nhánh hiện tại"><i class="codicon codicon-repo-pull"></i></button>
+              <button id="btn-refresh" title="Làm mới"><i class="codicon codicon-refresh"></i></button>
+              <button id="btn-collapse" class="files-only" title="Thu gọn tất cả"><i class="codicon codicon-collapse-all"></i></button>
+            </div>
+          </div>
+          <div id="files-view" class="side-view" tabindex="0"></div>
+          <div id="agents-view" class="side-view" tabindex="0"></div>
+          <div id="commit-view" class="side-view"></div>
+        </aside>
+        <div class="splitter vertical" id="split-side"></div>
+        <section id="work">
+          <div id="main-area" class="view-ai">
+            <!-- Tab file nằm trên thanh AI (chỉ hiện khi có file mở) -->
+            <div id="tabbar"></div>
+            <!-- Thanh AI: bấm để quay về khung AI -->
+            <div class="pane-header ai-header" id="ai-header" title="Khung AI (Ctrl+1)">
+              <span class="ai-title">
+                <i class="codicon codicon-sparkle"></i>
+                <span id="ai-title-text">Claude Code</span>
+                <span id="ai-project" class="ai-project"></span>
+              </span>
+              <div class="actions">
+                <button id="btn-ai-new" title="Phiên Claude mới"><i class="codicon codicon-add"></i></button>
+                <button id="btn-ai-list" title="Danh sách phiên (Ctrl+Shift+A)"><i class="codicon codicon-history"></i></button>
+                <button id="btn-ai-stop" title="Dừng phiên đang hiển thị"><i class="codicon codicon-debug-stop"></i></button>
+              </div>
+            </div>
+            <div id="main-content">
+              <div id="ai-body"></div>
+              <div id="editor-host">
+                <div id="editor"></div>
+              </div>
+            </div>
+            <div id="ai-tabs" hidden></div>
+          </div>
+        </section>
+        </div>
+          <div class="splitter horizontal" id="split-term"></div>
+          <div id="terminal-panel">
+            <div class="pane-header">
+              <div id="term-tabs"></div>
+              <div class="actions">
+                <button id="btn-new-term" title="Terminal mới (Ctrl+Shift+`)"><i class="codicon codicon-add"></i></button>
+                <button id="btn-max-term" title="Phóng to / thu nhỏ panel"><i class="codicon codicon-chevron-up"></i></button>
+                <button id="btn-hide-term" title="Ẩn panel (Ctrl+`)"><i class="codicon codicon-close"></i></button>
+              </div>
+            </div>
+            <div id="term-body"></div>
+          </div>
+          <div id="git-panel"></div>
+        </div>
+      </div>
+      <footer id="statusbar">
+        <span id="status-branch" title="Nhánh Git" style="display:none"><i class="codicon codicon-git-branch"></i><span></span></span>
+        <span id="status-left"></span>
+        <span id="status-problems" title="Problems (Alt+6)" style="display:none"><i class="codicon codicon-error"></i><span class="p-err">0</span><i class="codicon codicon-warning"></i><span class="p-warn">0</span></span>
+        <span id="status-right"></span>
+        <span id="status-lsp" style="display:none"><i class="codicon codicon-symbol-namespace"></i><span>TS</span></span>
+      </footer>
+    </div>
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>

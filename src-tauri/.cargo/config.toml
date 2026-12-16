@@ -1,0 +1,3 @@
+[build]
+# Giới hạn số luồng biên dịch để tránh hết RAM
+jobs = 2

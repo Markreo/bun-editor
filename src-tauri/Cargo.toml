@@ -1,0 +1,28 @@
+[package]
+name = "ge"
+version = "0.1.0"
+description = "ge - editor cá nhân"
+edition = "2021"
+
+[lib]
+name = "ge_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[profile.dev.package."*"]
+debug = false
+
+[dependencies]
+grep-matcher = "0.1.10"
+grep-regex = "0.1.15"
+grep-searcher = "0.1.18"
+ignore = "0.4.35"
+notify = "9.0.0"
+portable-pty = "0.9.0"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+tauri = { version = "2.13.1", features = [] }
+tauri-plugin-dialog = "2.9.0"
+trash = "5.4.2"
+
+[build-dependencies]
+tauri-build = { version = "2.8.1", features = [] }
