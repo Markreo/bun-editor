@@ -608,6 +608,8 @@ settings.onChange((s) => {
     tabSize: s['editor.tabSize'],
     insertSpaces: s['editor.insertSpaces'],
   });
+  const delay = Number(s['editor.autoSaveDelay']);
+  editor.autoSaveDelay = Number.isFinite(delay) && delay > 0 ? Math.max(200, delay) : 0;
   for (const m of monaco.editor.getModels()) {
     m.updateOptions({ tabSize: s['editor.tabSize'], insertSpaces: s['editor.insertSpaces'] });
   }
@@ -619,6 +621,8 @@ editor.beforeSave = async (model, shown) => {
   const action = editor.editor.getAction('editor.action.formatDocument');
   if (action?.isSupported()) await action.run();
 };
+// settings.json không tự động lưu: lưu là áp dụng ngay, lưu lúc đang gõ dở sẽ báo lỗi JSON
+editor.autoSaveExclude = (path) => settings.isSettingsFile(path);
 // Lưu settings.json trong app = áp dụng ngay
 editor.afterSave = (path) => {
   if (settings.isSettingsFile(path)) void settings.reload();
@@ -771,11 +775,23 @@ window.addEventListener('contextmenu', (e) => {
 type QuitChoice = 'save' | 'discard' | 'cancel';
 
 // Lưu vị trí con trỏ / tab / terminal khi rời cửa sổ hoặc đóng app
-window.addEventListener('blur', () => workspace.save());
+window.addEventListener('blur', () => {
+  workspace.save();
+  editor.flushAutoSave();
+});
 window.addEventListener('beforeunload', () => workspace.save());
 
 void getCurrentWindow().onCloseRequested(async (event) => {
   workspace.save();
+  if (editor.dirtyCount()) {
+    // Tự động lưu: lưu luôn những file được phép rồi mới hỏi về phần còn lại
+    event.preventDefault();
+    await editor.saveAllAuto();
+    if (!editor.dirtyCount()) {
+      await getCurrentWindow().destroy();
+      return;
+    }
+  }
   const dirty = editor.dirtyCount();
   if (!dirty) return;
   event.preventDefault();

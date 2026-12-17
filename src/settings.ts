@@ -16,6 +16,8 @@ export interface Settings {
   'editor.wordWrap': 'off' | 'on';
   'editor.minimap': boolean;
   'editor.formatOnSave': boolean;
+  /** Tự động lưu sau khi ngừng sửa (ms); 0 = tắt */
+  'editor.autoSaveDelay': number;
   'terminal.fontFamily': string;
   'terminal.fontSize': number;
   /** Shell cho terminal mới; để trống = tự chọn (pwsh → powershell → cmd) */
@@ -32,6 +34,7 @@ export const DEFAULTS: Settings = {
   'editor.wordWrap': 'off',
   'editor.minimap': true,
   'editor.formatOnSave': false,
+  'editor.autoSaveDelay': 1000,
   'terminal.fontFamily': "'Cascadia Mono', 'Cascadia Code', Consolas, 'Courier New', monospace",
   'terminal.fontSize': 13,
   'terminal.shell': '',
@@ -46,7 +49,8 @@ const DESCRIPTIONS: Record<keyof Settings, string> = {
   'editor.insertSpaces': 'Nhấn Tab chèn khoảng trắng thay vì ký tự tab',
   'editor.wordWrap': 'Tự xuống dòng: "off" hoặc "on"',
   'editor.minimap': 'Hiện minimap',
-  'editor.formatOnSave': 'Định dạng file (như Ctrl+Alt+L) trước khi lưu',
+  'editor.formatOnSave': 'Định dạng file (như Ctrl+Alt+L) khi lưu bằng Ctrl+S (tự động lưu thì không)',
+  'editor.autoSaveDelay': 'Tự động lưu sau khi ngừng sửa bao nhiêu ms (rời editor / cửa sổ thì lưu ngay); 0 = tắt',
   'terminal.fontFamily': 'Font của terminal',
   'terminal.fontSize': 'Cỡ chữ terminal (px)',
   'terminal.shell': 'Shell cho terminal mới (vd "pwsh.exe", "cmd.exe", "C:\\\\Program Files\\\\Git\\\\bin\\\\bash.exe"); trống = tự chọn',

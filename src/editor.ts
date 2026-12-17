@@ -70,6 +70,8 @@ export class EditorManager {
     });
 
     this.editor.onDidChangeCursorPosition(() => this.updateStatus());
+    // Rời editor (sang terminal, cây file, tab khác…): lưu ngay, không chờ hết hạn
+    this.editor.onDidBlurEditorWidget(() => this.flushAutoSave());
     this.host.style.display = 'none';
 
     // Cuộn ngang thanh tab bằng con lăn chuột
@@ -273,6 +275,7 @@ export class EditorManager {
       if (tab.model !== model) return;
       const wasDirty = tab.tabEl.classList.contains('dirty');
       this.renderTab(tab);
+      this.scheduleAutoSave(tab);
       if (wasDirty !== this.isDirty(tab)) this.events.onTabsChange(this.groupOf(tab));
     });
   }
@@ -334,10 +337,76 @@ export class EditorManager {
   /** Chạy sau khi lưu thành công; gán từ ngoài */
   afterSave: ((path: string) => void) | null = null;
 
-  async save(tab: Tab | null = this.g.active): Promise<boolean> {
-    if (!tab) return false;
+  // ---------- Tự động lưu ----------
+
+  /** Tự động lưu sau khi ngừng sửa bao nhiêu ms; 0 = tắt. Gán từ ngoài theo settings */
+  autoSaveDelay = 1000;
+  /** File không tự động lưu (ví dụ settings.json: lưu là áp dụng ngay); gán từ ngoài */
+  autoSaveExclude: ((path: string) => boolean) | null = null;
+  private autoTimers = new Map<Tab, number>();
+
+  private autoSaveOn(tab: Tab) {
+    return this.autoSaveDelay > 0 && !this.autoSaveExclude?.(tab.path);
+  }
+
+  private scheduleAutoSave(tab: Tab) {
+    window.clearTimeout(this.autoTimers.get(tab));
+    this.autoTimers.delete(tab);
+    if (!this.autoSaveOn(tab) || !this.isDirty(tab)) return;
+    this.autoTimers.set(
+      tab,
+      window.setTimeout(() => {
+        this.autoTimers.delete(tab);
+        void this.autoSave(tab);
+      }, this.autoSaveDelay),
+    );
+  }
+
+  private isOpen(tab: Tab) {
+    for (const g of this.groups.values()) if (g.tabs.includes(tab)) return true;
+    return false;
+  }
+
+  private async autoSave(tab: Tab) {
+    if (!this.autoSaveOn(tab) || tab.conflictOpen || tab.model.isDisposed() || !this.isOpen(tab) || !this.isDirty(tab)) return;
+    // Bản trên đĩa vừa bị sửa bên ngoài (AI, công cụ khác) mà ta chưa biết: không ghi đè, để reloadTab hỏi.
+    // File đã bị xoá: không tự tạo lại.
+    let disk;
     try {
-      if (this.beforeSave) {
+      disk = await readFile(tab.path);
+    } catch {
+      return;
+    }
+    if (disk.content !== tab.diskContent) {
+      void this.reloadTab(tab);
+      return;
+    }
+    if (tab.conflictOpen || !this.isOpen(tab) || !this.isDirty(tab)) return;
+    await this.save(tab, true);
+  }
+
+  /** Lưu (không format) mọi file chưa lưu được phép tự động lưu, ở mọi nhóm — trước khi thoát. */
+  async saveAllAuto() {
+    for (const g of this.groups.values())
+      for (const t of g.tabs) if (this.isDirty(t) && this.autoSaveOn(t) && !t.conflictOpen) await this.save(t, true);
+  }
+
+  /** Lưu ngay mọi file đang chờ tự động lưu (rời editor, rời cửa sổ). */
+  flushAutoSave() {
+    for (const [tab, timer] of [...this.autoTimers]) {
+      window.clearTimeout(timer);
+      this.autoTimers.delete(tab);
+      void this.autoSave(tab);
+    }
+  }
+
+  /** `auto`: tự động lưu — không format (tránh làm xê dịch chữ khi đang gõ). */
+  async save(tab: Tab | null = this.g.active, auto = false): Promise<boolean> {
+    if (!tab) return false;
+    window.clearTimeout(this.autoTimers.get(tab));
+    this.autoTimers.delete(tab);
+    try {
+      if (this.beforeSave && !auto) {
         try {
           await this.beforeSave(tab.model, this.editor.getModel() === tab.model);
         } catch {
@@ -376,6 +445,9 @@ export class EditorManager {
 
   /** Đóng tab trong nhóm hiện tại. Trả về false nếu người dùng huỷ. */
   async close(tab: Tab): Promise<boolean> {
+    if (this.isDirty(tab) && this.autoSaveOn(tab) && !tab.conflictOpen) {
+      if (!(await this.save(tab, true))) return false;
+    }
     if (this.isDirty(tab)) {
       this.activate(tab);
       const choice = await choose<CloseChoice>(

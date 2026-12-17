@@ -40,6 +40,8 @@ pub fn run() {
             git::git_update_branch,
             git::git_merge_into_current,
             git::git_checkout,
+            git::git_rename_branch,
+            git::git_delete_branch,
             git::git_log,
             git::git_commit_detail,
             git::git_file_at,

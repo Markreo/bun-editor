@@ -246,11 +246,15 @@ fn lines(out: Option<Vec<u8>>) -> Vec<String> {
 }
 
 #[tauri::command]
-pub async fn git_push_info(root: String) -> Result<PushInfo, String> {
+pub async fn git_push_info(root: String, branch: Option<String>) -> Result<PushInfo, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let root = PathBuf::from(&root);
-        let branch = lines(git(&root, &["symbolic-ref", "--short", "-q", "HEAD"])).into_iter().next();
-        let upstream = lines(git(&root, &["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"])).into_iter().next();
+        // branch = None: nhánh hiện tại
+        let branch = branch.filter(|b| !b.is_empty()).or_else(|| current_branch(&root));
+        let local_ref = branch.as_ref().map(|b| format!("refs/heads/{b}"));
+        let upstream = local_ref
+            .as_ref()
+            .and_then(|r| lines(git(&root, &["for-each-ref", "--format=%(upstream:short)", r])).into_iter().next());
         let remotes = lines(git(&root, &["remote"]));
         let remote = upstream
             .as_ref()
@@ -258,10 +262,12 @@ pub async fn git_push_info(root: String) -> Result<PushInfo, String> {
             .or_else(|| remotes.iter().find(|r| *r == "origin").cloned())
             .or_else(|| remotes.first().cloned());
         let fmt = "--format=%H%x1f%h%x1f%s%x1f%an%x1f%at";
-        let out = if upstream.is_some() {
-            git(&root, &["log", fmt, "-n", "200", "@{u}..HEAD"])
+        let tip = local_ref.clone().unwrap_or_else(|| "HEAD".into());
+        let out = if let Some(u) = &upstream {
+            let range = format!("{u}..{tip}");
+            git(&root, &["log", fmt, "-n", "200", &range])
         } else {
-            git(&root, &["log", fmt, "-n", "200", "HEAD", "--not", "--remotes"])
+            git(&root, &["log", fmt, "-n", "200", &tip, "--not", "--remotes"])
         };
         let commits = lines(out)
             .into_iter()
@@ -314,6 +320,8 @@ pub async fn git_commit_files(root: String, hash: String) -> Result<Vec<(String,
 pub struct PushRequest {
     root: String,
     remote: String,
+    /// Nhánh local cần push (None = HEAD)
+    branch: Option<String>,
     /// Tên nhánh trên remote
     target: String,
     set_upstream: bool,
@@ -324,7 +332,8 @@ pub struct PushRequest {
 #[tauri::command]
 pub async fn git_push(req: PushRequest) -> Result<String, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        let refspec = format!("HEAD:refs/heads/{}", req.target);
+        let source = req.branch.as_deref().filter(|b| !b.is_empty()).map(|b| format!("refs/heads/{b}"));
+        let refspec = format!("{}:refs/heads/{}", source.as_deref().unwrap_or("HEAD"), req.target);
         let mut args = vec!["push", "--porcelain"];
         if req.set_upstream {
             args.push("--set-upstream");
@@ -366,6 +375,27 @@ pub struct BranchList {
     local: Vec<BranchInfo>,
     /// Nhánh remote, ví dụ "origin/develop" (không gồm origin/HEAD)
     remote: Vec<String>,
+    /// Nhánh local vừa checkout gần đây (mới nhất trước, không gồm nhánh hiện tại)
+    recent: Vec<String>,
+}
+
+/// Nhánh checkout gần đây, đọc từ reflog của HEAD ("checkout: moving from a to b").
+fn recent_branches(root: &Path, current: Option<&str>, local: &[BranchInfo], max: usize) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for l in lines(git(root, &["reflog", "-n", "1000", "--format=%gs", "HEAD"])) {
+        let Some(rest) = l.strip_prefix("checkout: moving from ") else { continue };
+        let Some((from, to)) = rest.split_once(" to ") else { continue };
+        for name in [to, from] {
+            if Some(name) != current && !out.iter().any(|n| n == name) && local.iter().any(|b| b.name == name) {
+                out.push(name.to_string());
+            }
+        }
+        if out.len() >= max {
+            break;
+        }
+    }
+    out.truncate(max);
+    out
 }
 
 fn parse_track(track: &str) -> (u32, u32, bool) {
@@ -389,7 +419,7 @@ pub async fn git_branches(root: String) -> Result<BranchList, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let root = PathBuf::from(&root);
         let current = current_branch(&root);
-        let local = lines(git(
+        let local: Vec<BranchInfo> = lines(git(
             &root,
             &["for-each-ref", "--format=%(refname:short)%1f%(upstream:short)%1f%(upstream:track,nobracket)", "refs/heads"],
         ))
@@ -408,7 +438,8 @@ pub async fn git_branches(root: String) -> Result<BranchList, String> {
                 symref.is_empty().then(|| name.to_string())
             })
             .collect();
-        Ok(BranchList { current, local, remote })
+        let recent = recent_branches(&root, current.as_deref(), &local, 5);
+        Ok(BranchList { current, local, remote, recent })
     })
     .await
     .map_err(|e| e.to_string())?
@@ -525,12 +556,66 @@ pub async fn git_merge_into_current(root: String, from: String, rebase: bool) ->
     .map_err(|e| e.to_string())?
 }
 
-/// Checkout một nhánh local, hoặc nhánh remote (tạo nhánh local theo dõi nó).
+fn ref_exists(root: &Path, refname: &str) -> bool {
+    git(root, &["show-ref", "--verify", "--quiet", refname]).is_some()
+}
+
+/// Checkout một nhánh local, hoặc nhánh remote "origin/x": chuyển sang nhánh local x nếu đã có,
+/// không thì tạo nhánh local x theo dõi origin/x.
 #[tauri::command]
 pub async fn git_checkout(root: String, branch: String) -> Result<String, String> {
-    tauri::async_runtime::spawn_blocking(move || run_visible(Path::new(&root), &["switch", &branch], false, None))
-        .await
-        .map_err(|e| e.to_string())?
+    tauri::async_runtime::spawn_blocking(move || {
+        let root = PathBuf::from(&root);
+        if ref_exists(&root, &format!("refs/heads/{branch}")) {
+            return run_visible(&root, &["switch", &branch], false, None);
+        }
+        if ref_exists(&root, &format!("refs/remotes/{branch}")) {
+            if let Some((_, name)) = branch.split_once('/') {
+                if ref_exists(&root, &format!("refs/heads/{name}")) {
+                    return run_visible(&root, &["switch", name], false, None);
+                }
+            }
+            return run_visible(&root, &["switch", "--track", &branch], false, None);
+        }
+        run_visible(&root, &["switch", &branch], false, None)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// Đổi tên nhánh local.
+#[tauri::command]
+pub async fn git_rename_branch(root: String, from: String, to: String) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let root = PathBuf::from(&root);
+        let to = to.trim();
+        if git(&root, &["check-ref-format", "--branch", to]).is_none() || to.starts_with('-') {
+            return Err(format!("Tên nhánh không hợp lệ: {to}"));
+        }
+        if !ref_exists(&root, &format!("refs/heads/{from}")) {
+            return Err(format!("Không có nhánh {from}"));
+        }
+        run_visible(&root, &["branch", "-m", &from, to], false, None)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// Xoá nhánh local. force = false: git từ chối nếu nhánh chưa được merge (lỗi chứa "not fully merged").
+#[tauri::command]
+pub async fn git_delete_branch(root: String, branch: String, force: bool) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let root = PathBuf::from(&root);
+        if current_branch(&root).as_deref() == Some(branch.as_str()) {
+            return Err(format!("Không xoá được nhánh đang checkout ({branch})"));
+        }
+        if !ref_exists(&root, &format!("refs/heads/{branch}")) {
+            return Err(format!("Không có nhánh {branch}"));
+        }
+        run_visible(&root, &["branch", if force { "-D" } else { "-d" }, &branch], false, None)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 // ---------- Git Log (tab Git: graph, danh sách commit, chi tiết) ----------

@@ -163,13 +163,17 @@ export interface PushInfo {
   remote: string | null;
   commits: CommitInfo[];
 }
-export const gitPushInfo = (root: string) => invoke<PushInfo>('git_push_info', { root });
+/** branch = null: nhánh hiện tại */
+export const gitPushInfo = (root: string, branch: string | null = null) =>
+  invoke<PushInfo>('git_push_info', { root, branch });
 export const gitCommitFiles = (root: string, hash: string) =>
   invoke<[string, string][]>('git_commit_files', { root, hash });
 
 export interface PushRequest {
   root: string;
   remote: string;
+  /** Nhánh local cần push (null = HEAD) */
+  branch: string | null;
   target: string;
   setUpstream: boolean;
   force: boolean;
@@ -190,6 +194,8 @@ export interface BranchList {
   current: string | null;
   local: BranchInfo[];
   remote: string[];
+  /** Nhánh local checkout gần đây (mới nhất trước, không gồm nhánh hiện tại) */
+  recent: string[];
 }
 export const gitBranches = (root: string) => invoke<BranchList>('git_branches', { root });
 export const gitCreateBranch = (req: { root: string; name: string; base: string | null; checkout: boolean }) =>
@@ -203,7 +209,13 @@ export const gitUpdateBranch = (root: string, branch: string, rebase: boolean) =
   invoke<string>('git_update_branch', { root, branch, rebase });
 export const gitMergeIntoCurrent = (root: string, from: string, rebase: boolean) =>
   invoke<string>('git_merge_into_current', { root, from, rebase });
+/** Nhánh local, hoặc nhánh remote "origin/x" (chuyển sang / tạo nhánh local x theo dõi nó) */
 export const gitCheckout = (root: string, branch: string) => invoke<string>('git_checkout', { root, branch });
+export const gitRenameBranch = (root: string, from: string, to: string) =>
+  invoke<string>('git_rename_branch', { root, from, to });
+/** force = false: git từ chối nếu nhánh chưa merge (lỗi chứa "not fully merged") */
+export const gitDeleteBranch = (root: string, branch: string, force: boolean) =>
+  invoke<string>('git_delete_branch', { root, branch, force });
 
 // ---------- Git Log ----------
 

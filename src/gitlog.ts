@@ -183,7 +183,7 @@ export class GitLogPanel {
     try {
       this.branches = await gitBranches(p.root);
     } catch {
-      this.branches = { current: null, local: [], remote: [] };
+      this.branches = { current: null, local: [], remote: [], recent: [] };
     }
     if (p !== this.project) return;
     const cur = this.filters.get(p.key) ?? '';

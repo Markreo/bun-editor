@@ -10,7 +10,7 @@ import {
   gitPushInfo,
   PushInfo,
 } from './api';
-import { checkoutDialog, newBranchDialog, RunGit, updateCurrentBranch, updateProjectDialog } from './branch';
+import { branchPopup, checkoutDialog, newBranchDialog, RunGit, updateCurrentBranch, updateProjectDialog } from './branch';
 import { basename, dirname, pathKey, relative } from './path';
 import { badgeFor } from './tree';
 import { el, MenuItem, showMenu, statusTask, toast, withStatus } from './ui';
@@ -544,19 +544,15 @@ export class CommitPanel {
 
   /** Menu nhánh (ô nhánh trên thanh tiêu đề, thanh trạng thái, nhãn nhánh của project). */
   branchMenu(x: number, y: number) {
-    if (!this.gitProject()) return;
-    const branch = this.info?.branch;
-    const items: MenuItem[] = [];
-    if (branch) {
-      const behind = this.info?.behind ? `↓${this.info.behind}` : '';
-      items.push({ label: `Update nhánh ${branch}`, hint: behind, action: () => this.updateBranch() });
-    }
-    items.push(
-      { label: 'Checkout…', action: () => this.checkout() },
-      { label: 'Nhánh mới…', action: () => this.newBranch() },
-      { label: 'Push…', hint: 'Ctrl+Shift+K', action: () => this.openPush(), separator: true },
-    );
-    showMenu(x, y, items);
+    const p = this.gitProject();
+    if (!p) return;
+    void branchPopup(p, x, y, {
+      run: this.runGit,
+      push: (branch) => this.openPush(branch),
+      updateProject: () => this.updateProject(),
+      newBranch: () => this.newBranch(),
+      checkoutDialog: () => this.checkout(),
+    });
   }
 
   /** Commit rồi mở hộp thoại Push (Ctrl+Alt+K). */
@@ -565,14 +561,14 @@ export class CommitPanel {
   }
 
   /** Hộp thoại Push của project đang hiển thị (Ctrl+Shift+K). */
-  openPush() {
+  openPush(branch: string | null = null) {
     const p = this.project;
     if (!p) return;
     if (this.info === null) {
       toast('Project không nằm trong repo Git');
       return;
     }
-    void openPushDialog(p, this.skipHooks.checked, () => this.hooks.refreshGit(p));
+    void openPushDialog(p, this.skipHooks.checked, () => this.hooks.refreshGit(p), branch);
   }
 }
 
@@ -620,10 +616,10 @@ function when(unix: number) {
   return `${d.toLocaleDateString('vi-VN', { day: '2-digit', month: '2-digit', year: 'numeric' })} ${time}`;
 }
 
-async function openPushDialog(p: CommitProject, skipHooks: boolean, onPushed: () => Promise<void>) {
+async function openPushDialog(p: CommitProject, skipHooks: boolean, onPushed: () => Promise<void>, branch: string | null) {
   let info: PushInfo;
   try {
-    info = await gitPushInfo(p.root);
+    info = await gitPushInfo(p.root, branch);
   } catch (e) {
     showOutput('Không đọc được thông tin push', String(e));
     return;
@@ -762,6 +758,7 @@ async function openPushDialog(p: CommitProject, skipHooks: boolean, onPushed: ()
         gitPush({
           root: p.root,
           remote,
+          branch: info.branch,
           target: t,
           setUpstream: !info.upstream,
           force: force.checked,
