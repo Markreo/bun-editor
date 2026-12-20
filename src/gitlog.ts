@@ -1,5 +1,6 @@
 // Tab Git (kiểu Git Log của WebStorm): graph + danh sách commit (message, tác giả, ngày, hash),
-// lọc theo nhánh; chọn commit để xem message đầy đủ và file thay đổi, nhấn đúp file để xem diff.
+// lọc theo nhánh; chọn commit để xem message đầy đủ và file thay đổi; chọn file rồi
+// nhấn đúp / Enter / Ctrl+D để xem diff, F4 mở bản hiện tại.
 import {
   BranchList,
   CommitDetail,
@@ -78,6 +79,11 @@ export class GitLogPanel {
   private gen = 0; // tăng mỗi lần tải lại, bỏ kết quả cũ
   private sel = -1;
   private detailGen = 0;
+  /** File thay đổi của commit đang xem (danh sách bên phải) */
+  private fileRows: { el: HTMLElement; path: string; diff(): void; open?(): void }[] = [];
+  private fileSel = -1;
+  /** Đường dẫn file chọn gần nhất: giữ lựa chọn khi chuyển sang commit khác có cùng file */
+  private lastFile = '';
 
   private titleProject: HTMLElement;
   private branchSel: HTMLSelectElement;
@@ -392,7 +398,12 @@ export class GitLogPanel {
     else if (e.key === 'Home') this.select(0);
     else if (e.key === 'End') this.select(this.rows.length - 1);
     else if (e.ctrlKey && e.key.toLowerCase() === 'c' && this.rows[this.sel]) copy(this.rows[this.sel].c.hash, 'Đã sao chép hash');
-    else handled = false;
+    else if (e.ctrlKey && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 'd') {
+      // Ctrl+D trên commit: xem diff của file đang chọn bên phải
+      const f = this.fileRows[this.fileSel];
+      if (f) f.diff();
+      else toast('Chọn một file trong danh sách bên phải để xem diff');
+    } else handled = false;
     if (handled) {
       e.preventDefault();
       e.stopPropagation();
@@ -417,38 +428,45 @@ export class GitLogPanel {
 
   private renderDetail(d: CommitDetail | null, c?: LogCommit, files: [string, string][] = []) {
     this.detail.replaceChildren();
+    this.fileRows = [];
+    this.fileSel = -1;
     if (!d || !c) {
       this.detail.append(el('div', 'cm-empty', 'Chọn một commit để xem chi tiết'));
       return;
     }
     // File thay đổi
     const filesBox = el('div', 'gl-files');
+    filesBox.tabIndex = 0;
+    filesBox.addEventListener('keydown', (e) => this.onFileKey(e));
     filesBox.append(el('div', 'gl-section', `${files.length} file thay đổi`));
     for (const [status, path] of files) {
       const [oldPath, newPath] = path.includes(' → ') ? path.split(' → ') : [path, path];
       const row = el('div', 'gl-file');
       row.dataset.git = status;
-      row.tabIndex = 0;
       const dir = dirname(newPath) === newPath ? '' : dirname(newPath);
       row.append(el('span', 'gl-file-status', status), el('span', 'gl-file-name', basename(newPath)), el('span', 'cm-dir', dir));
-      row.title = `${path}\n${STATUS_TEXT[status] ?? status}\nNhấn đúp / Enter: xem diff`;
-      const diff = () => void this.showFileDiff(d, c, status, oldPath, newPath);
-      row.ondblclick = diff;
-      row.onkeydown = (e) => {
-        if (e.key === 'Enter') {
-          e.preventDefault();
-          diff();
-        }
-      };
+      row.title = `${path}\n${STATUS_TEXT[status] ?? status}\nNhấn đúp / Enter / Ctrl+D: xem diff${status !== 'D' ? ' · F4: mở bản hiện tại' : ''}`;
+      const k = this.fileRows.length;
+      this.fileRows.push({
+        el: row,
+        path: newPath,
+        diff: () => void this.showFileDiff(d, c, status, oldPath, newPath),
+        open: status !== 'D' ? () => this.hooks.openFile(this.abs(newPath)) : undefined,
+      });
+      row.onmousedown = () => this.selectFile(k, false);
+      row.ondblclick = () => this.fileRows[k].diff();
       row.oncontextmenu = (e) => {
         e.preventDefault();
-        const items: MenuItem[] = [{ label: 'Show Diff', action: diff }];
-        if (status !== 'D' && this.info?.top)
-          items.push({ label: 'Mở bản hiện tại', action: () => this.hooks.openFile(this.abs(newPath)) });
-        items.push({ label: 'Sao chép đường dẫn', action: () => copy(newPath, 'Đã sao chép đường dẫn') });
-        showMenu(e.clientX, e.clientY, items);
+        this.selectFile(k, false);
+        filesBox.focus();
+        this.fileMenu(k, e.clientX, e.clientY);
       };
       filesBox.append(row);
+    }
+    // Chọn sẵn file đã chọn ở commit trước (nếu có), không thì file đầu tiên
+    if (this.fileRows.length) {
+      const keep = this.fileRows.findIndex((f) => f.path === this.lastFile);
+      this.selectFile(keep >= 0 ? keep : 0, false, keep >= 0);
     }
     if (!files.length) filesBox.append(el('div', 'cm-empty', 'Không có file'));
 
@@ -489,6 +507,50 @@ export class GitLogPanel {
     }
     info.append(meta);
     this.detail.append(info, filesBox);
+  }
+
+  private selectFile(i: number, scroll = true, remember = true) {
+    if (i < 0 || i >= this.fileRows.length) return;
+    this.fileRows[this.fileSel]?.el.classList.remove('selected');
+    this.fileSel = i;
+    const f = this.fileRows[i];
+    f.el.classList.add('selected');
+    if (remember) this.lastFile = f.path;
+    if (scroll) f.el.scrollIntoView({ block: 'nearest' });
+  }
+
+  private fileMenu(i: number, x: number, y: number) {
+    const f = this.fileRows[i];
+    if (!f) return;
+    const items: MenuItem[] = [{ label: 'Show Diff', hint: 'Ctrl+D', action: f.diff }];
+    if (f.open && this.info?.top) items.push({ label: 'Mở bản hiện tại', hint: 'F4', action: f.open });
+    items.push({ label: 'Sao chép đường dẫn', hint: 'Ctrl+Shift+C', action: () => copy(f.path, 'Đã sao chép đường dẫn') });
+    showMenu(x, y, items);
+  }
+
+  private onFileKey(e: KeyboardEvent) {
+    const n = this.fileRows.length;
+    if (!n) return;
+    const f = this.fileRows[this.fileSel];
+    const key = e.key.toLowerCase();
+    let handled = true;
+    if (e.key === 'ArrowDown') this.selectFile(Math.min(this.fileSel + 1, n - 1));
+    else if (e.key === 'ArrowUp') this.selectFile(Math.max(this.fileSel - 1, 0));
+    else if (e.key === 'Home') this.selectFile(0);
+    else if (e.key === 'End') this.selectFile(n - 1);
+    else if (f && (e.key === 'Enter' || (e.ctrlKey && !e.shiftKey && !e.altKey && key === 'd'))) f.diff();
+    else if (f && e.key === 'F4' && !e.ctrlKey) {
+      if (f.open) f.open();
+      else toast('File đã bị xoá trong commit này');
+    } else if (f && e.ctrlKey && e.shiftKey && key === 'c') copy(f.path, 'Đã sao chép đường dẫn');
+    else if (f && (e.key === 'ContextMenu' || (e.shiftKey && e.key === 'F10'))) {
+      const r = f.el.getBoundingClientRect();
+      this.fileMenu(this.fileSel, r.left + 40, r.bottom);
+    } else handled = false;
+    if (handled) {
+      e.preventDefault();
+      e.stopPropagation();
+    }
   }
 
   private abs(rel: string) {

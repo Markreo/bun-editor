@@ -1894,8 +1894,10 @@ button:focus-visible {
 .gl-hash-link:hover { text-decoration: underline; }
 .gl-section { padding: 6px 12px; font-size: 11px; color: var(--text-dim); background: var(--bg-header); border-bottom: 1px solid var(--border); position: sticky; top: 0; }
 .gl-file { display: flex; align-items: center; gap: 6px; height: 22px; padding: 0 12px; white-space: nowrap; font-size: 12px; cursor: default; outline: none; }
-.gl-file:hover { background: var(--bg-hover); }
-.gl-file:focus { background: var(--bg-selected); }
+.gl-files { outline: none; }
+.gl-file:hover:not(.selected) { background: var(--bg-hover); }
+.gl-file.selected { background: var(--bg-active); }
+.gl-files:focus .gl-file.selected { background: var(--bg-selected); }
 .gl-file-status { flex: none; width: 12px; font-weight: 700; color: var(--text-dim); }
 .gl-file-name { flex: none; }
 .gl-file .cm-dir { flex: 1; }
