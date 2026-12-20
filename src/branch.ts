@@ -531,18 +531,16 @@ let closePopup: (() => void) | null = null;
  * Popup nhánh kiểu WebStorm: ô lọc, thao tác chung, nhóm Recent / Local / Remote.
  * Chọn một nhánh để mở menu con: Checkout, New Branch from…, Update, Push…, Rename…, Delete.
  */
-export async function branchPopup(p: BranchProject, x: number, y: number, actions: BranchPopupActions) {
+export function branchPopup(p: BranchProject, x: number, y: number, actions: BranchPopupActions) {
   closePopup?.();
-  let list: BranchList;
-  try {
-    list = await gitBranches(p.root);
-  } catch (e) {
-    await actions.run('', () => Promise.reject(e), () => '');
-    return;
-  }
+  // Mở popup ngay, danh sách nhánh nạp nền (hiện "Đang tải…" trong lúc chờ)
+  let list: BranchList = { current: null, local: [], remote: [], recent: [] };
+  let loading = true;
+  let loadError = '';
+  let alive = true;
   const prevFocus = document.activeElement as HTMLElement | null;
   const collapsed = collapsedGroups();
-  const localByName = new Map(list.local.map((b) => [b.name, b]));
+  let localByName = new Map<string, BranchInfo>();
 
   const popup = el('div', 'branch-popup');
   const searchRow = el('div', 'bp-search');
@@ -553,7 +551,10 @@ export async function branchPopup(p: BranchProject, x: number, y: number, action
   const clear = el('i', 'codicon codicon-close bp-clear');
   clear.title = 'Xoá bộ lọc';
   clear.style.visibility = 'hidden';
-  searchRow.append(input, clear);
+  const fetchBtn = el('i', 'codicon codicon-repo-fetch bp-fetch');
+  const FETCH_TITLE = 'Fetch mọi remote (lấy nhánh mới về)';
+  fetchBtn.title = FETCH_TITLE;
+  searchRow.append(input, clear, fetchBtn);
   const listEl = el('div', 'bp-list');
   popup.append(searchRow, listEl);
   let sub: HTMLElement | null = null;
@@ -565,6 +566,7 @@ export async function branchPopup(p: BranchProject, x: number, y: number, action
   let sel = -1;
 
   const close = () => {
+    alive = false;
     popup.remove();
     closeSub();
     window.removeEventListener('keydown', onKey, true);
@@ -656,7 +658,23 @@ export async function branchPopup(p: BranchProject, x: number, y: number, action
         add({ kind: 'branch', ...b }, branchRow(b, q));
       }
     }
-    if (!any) listEl.append(el('div', 'bp-empty', q ? `Không có nhánh nào khớp “${q}”` : 'Repo chưa có nhánh nào'));
+    if (loading) {
+      const l = el('div', 'bp-empty bp-loading');
+      l.append(el('i', 'codicon codicon-loading status-spin'), document.createTextNode('Đang tải nhánh…'));
+      listEl.append(l);
+    } else if (loadError) {
+      const l = el('div', 'bp-empty error', 'Không đọc được danh sách nhánh');
+      l.title = loadError;
+      listEl.append(l);
+    } else if (!any) {
+      const empty = el('div', 'bp-empty', q ? `Không có nhánh nào khớp “${q}”` : 'Repo chưa có nhánh nào');
+      if (q) {
+        const f = el('span', 'bp-link', 'Fetch remote');
+        f.onclick = () => void doFetch();
+        empty.append(' — ', f);
+      }
+      listEl.append(empty);
+    }
     // Giữ dòng đang chọn; khi lọc thì chọn nhánh khớp đầu tiên
     let i = rows.findIndex(({ row }) =>
       row.kind === 'branch' ? `${row.group}:${row.name}` === keepKey : row.kind === 'group' ? row.key === keepKey : row.kind === 'action' && row.label === keepKey,
@@ -879,18 +897,63 @@ export async function branchPopup(p: BranchProject, x: number, y: number, action
   });
   listEl.addEventListener('scroll', closeSub);
 
+  /** Đọc lại danh sách nhánh rồi vẽ lại (giữ chữ đang lọc và dòng đang chọn). */
+  const load = async (first: boolean) => {
+    try {
+      const l = await gitBranches(p.root);
+      if (!alive) return;
+      list = l;
+      localByName = new Map(list.local.map((b) => [b.name, b]));
+      loadError = '';
+    } catch (e) {
+      if (!alive) return;
+      loadError = String(e);
+    }
+    loading = false;
+    render();
+    if (first && !input.value.trim()) {
+      // Luôn ở đầu danh sách; chọn sẵn nhánh hiện tại nếu nó đang nằm trong vùng nhìn thấy
+      listEl.scrollTop = 0;
+      const i = rows.findIndex(({ row }) => row.kind === 'branch' && row.group === 'local' && row.name === list.current);
+      if (i >= 0 && rows[i].el.getBoundingClientRect().bottom <= listEl.getBoundingClientRect().bottom) select(i, false);
+    }
+  };
+
+  let fetching = false;
+  const doFetch = async () => {
+    if (fetching) return;
+    fetching = true;
+    fetchBtn.className = 'codicon codicon-loading status-spin bp-fetch busy';
+    fetchBtn.title = 'Đang fetch remote…';
+    try {
+      const ok = await actions.run(`Đang fetch remote (${p.name})…`, () => gitFetch(p.root), () => 'Đã fetch mọi remote');
+      if (!alive) return;
+      if (ok) await load(false);
+      else close(); // nhường chỗ cho hộp thoại báo lỗi git
+    } finally {
+      fetching = false;
+      fetchBtn.className = 'codicon codicon-repo-fetch bp-fetch';
+      fetchBtn.title = FETCH_TITLE;
+    }
+    input.focus();
+  };
+  fetchBtn.onclick = () => void doFetch();
+
   document.body.append(popup);
+  // Đặt vị trí theo điểm neo, không theo chiều cao (chiều cao đổi khi danh sách nạp xong)
+  popup.style.left = `${Math.max(4, Math.min(x, window.innerWidth - popup.offsetWidth - 4))}px`;
+  if (y > window.innerHeight / 2) {
+    // Gọi từ thanh trạng thái (gần đáy cửa sổ): mở lên trên, neo cạnh dưới
+    popup.style.bottom = `${window.innerHeight - y}px`;
+    popup.style.maxHeight = `${Math.min(560, y - 8)}px`;
+  } else {
+    popup.style.top = `${y}px`;
+    popup.style.maxHeight = `${Math.min(560, window.innerHeight - y - 8)}px`;
+  }
   render();
-  // Chọn sẵn nhánh hiện tại (nếu nhóm Local đang mở), không thì dòng đầu
-  const curIdx = rows.findIndex(({ row }) => row.kind === 'branch' && row.group === 'local' && row.name === list.current);
-  if (curIdx >= 0) select(curIdx, true);
-  const r = popup.getBoundingClientRect();
-  popup.style.left = `${Math.max(4, Math.min(x, window.innerWidth - r.width - 4))}px`;
-  // Mở lên trên khi gọi từ thanh trạng thái (y gần đáy cửa sổ)
-  const top = y + r.height > window.innerHeight - 4 ? Math.max(4, y - r.height) : y;
-  popup.style.top = `${top}px`;
   window.addEventListener('keydown', onKey, true);
   window.addEventListener('mousedown', onDown, true);
   window.addEventListener('blur', close);
   input.focus();
+  void load(true);
 }

@@ -2374,6 +2374,17 @@ button:focus-visible { outline: 2px solid var(--focus); outline-offset: 1px; }
 .bp-input { flex: 1; min-width: 0; border: none; outline: none; background: transparent; color: var(--text); font: inherit; }
 .bp-clear { cursor: pointer; color: var(--text-dim); font-size: 14px; }
 .bp-clear:hover { color: var(--text-strong); }
+.bp-fetch {
+  flex: none;
+  cursor: pointer;
+  color: var(--text-dim);
+  font-size: 14px;
+  padding: 3px;
+  margin-right: -4px;
+  border-radius: 4px;
+}
+.bp-fetch:hover { color: var(--text-strong); background: var(--bg-selected); }
+.bp-fetch.busy { cursor: default; background: transparent; }
 .bp-list { flex: 1; min-height: 0; overflow-y: auto; }
 .bp-row {
   display: flex;
@@ -2400,6 +2411,10 @@ button:focus-visible { outline: 2px solid var(--focus); outline-offset: 1px; }
 .bp-branch.selected .bp-more, .bp-branch:hover .bp-more { visibility: visible; }
 .bp-separator { height: 1px; margin: 4px 10px; background: var(--border-popup); }
 .bp-empty { padding: 8px 16px; color: var(--text-dim); }
+.bp-empty.error { color: #f14c4c; }
+.bp-loading { display: flex; align-items: center; gap: 8px; }
+.bp-link { color: var(--focus); cursor: pointer; }
+.bp-link:hover { text-decoration: underline; }
 .bp-sub { position: fixed; z-index: 201; min-width: 240px; }
 .bp-sub .context-item { display: flex; gap: 24px; justify-content: space-between; }
 .bp-sub .context-item.selected { background: var(--bg-selected); color: var(--text-bright); }
