@@ -67,6 +67,8 @@ export class EditorManager {
       stickyScroll: { enabled: true },
       scrollBeyondLastLine: false,
       fixedOverflowWidgets: true,
+      // Menu chuột phải trong shadow DOM gắn vào body không nhận biến màu theme (--vscode-menu-*) → nền trong suốt
+      useShadowDOM: false,
     });
 
     this.editor.onDidChangeCursorPosition(() => this.updateStatus());

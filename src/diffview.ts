@@ -164,6 +164,7 @@ export function openDiff(req: DiffRequest) {
     overviewRulerLanes: 1,
     hideCursorInOverviewRuler: true,
     fixedOverflowWidgets: true,
+    useShadowDOM: false,
   };
   // Bên trái: số dòng vẽ ở cột giữa (sát dải nối) như WebStorm, nên tắt số dòng và thanh cuộn dọc của Monaco
   const left = monaco.editor.create(leftHost, {
