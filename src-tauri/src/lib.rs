@@ -1,3 +1,4 @@
+mod clipboard;
 mod fs_cmds;
 mod git;
 mod lsp;
@@ -25,6 +26,9 @@ pub fn run() {
             fs_cmds::create_file,
             fs_cmds::create_dir,
             fs_cmds::rename_path,
+            fs_cmds::copy_path,
+            clipboard::clipboard_write_file,
+            clipboard::clipboard_read_files,
             fs_cmds::delete_path,
             fs_cmds::list_files,
             git::git_info,

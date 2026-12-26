@@ -28,19 +28,19 @@ Yêu cầu môi trường: Rust (stable, MSVC toolchain), Node.js, Git, WebView2
 
 ### B. Cây thư mục
 - B1. Lazy-load thư mục con; ẩn file theo `.gitignore` (có nút bật/tắt hiện file ẩn).
-- B2. Tạo file/thư mục, đổi tên, xoá (vào Recycle Bin), kéo thả để di chuyển.
+- B2. Tạo file/thư mục, đổi tên, xoá (vào Recycle Bin), kéo thả để di chuyển. Ctrl+C / Ctrl+V chép file / thư mục (kể cả sang project khác, và hai chiều với Windows Explorer; Ctrl+X ở Explorer cũng chỉ chép): dán vào thư mục đang chọn hoặc thư mục chứa file đang chọn, trùng tên thì hỏi tên mới (gợi ý `tên-copy.ts`), không ghi đè.
 - B3. Tự cập nhật khi file trên đĩa thay đổi (AI sửa/tạo/xoá file).
 - B4. **Trạng thái Git trên cây**: màu + ký hiệu cho file đã sửa (M), mới (U/A), xoá (D), xung đột (C); thư mục cha được tô khi có file con thay đổi. Cập nhật theo sự kiện file (debounce) và khi focus lại cửa sổ.
 - B5. ~~Tab xem trước~~ — bỏ: click chỉ chọn, nhấn đúp / F4 / Enter mới mở file (AI là chính). Cây điều hướng được bằng bàn phím (mũi tên, Home/End, Enter/F4).
 
 ### C. Editor
-- C1. Nhiều tab, đánh dấu chưa lưu, Ctrl+S, Ctrl+Shift+S (lưu tất cả), đóng tab hỏi lưu nếu chưa lưu.
+- C1. Nhiều tab, đánh dấu chưa lưu, Ctrl+S, Ctrl+Shift+S (lưu tất cả), đóng tab hỏi lưu nếu chưa lưu. Chuột phải vào tab: đóng (tab này / các tab khác / bên trái / bên phải / tất cả), sao chép đường dẫn, chọn trên cây thư mục, xem diff (file có thay đổi), mở terminal tại thư mục, đổi tên, xoá.
 - C1b. **Tự động lưu**: lưu sau khi ngừng sửa `editor.autoSaveDelay` ms (mặc định 1000; 0 = tắt), lưu ngay khi rời editor / rời cửa sổ; đóng tab / thoát app thì lưu luôn không hỏi. Tự động lưu không format (format on save chỉ khi Ctrl+S). Trước khi tự lưu đọc lại file trên đĩa: nếu đã bị sửa bên ngoài (AI) thì không ghi đè mà hiện hộp thoại C4; file đã bị xoá thì không tự tạo lại. `settings.json` không tự động lưu.
 - C2. Tô màu cú pháp: TS, TSX, JS, JSX, JSON/JSONC, HTML, CSS/SCSS, Markdown, YAML, `.env` (tokenizer riêng: key, value, comment).
 - C3. Multi-cursor, undo/redo, tìm/thay trong file, đi đến dòng (Ctrl+G), minimap, word wrap bật/tắt.
 - C4. **Tự tải lại khi file bị sửa bên ngoài**; nếu đang có thay đổi chưa lưu thì hiện thông báo cho chọn: giữ bản của mình / tải bản trên đĩa.
 - C5. Giữ nguyên encoding UTF-8 (có/không BOM) và kiểu xuống dòng CRLF/LF; hiển thị trên status bar.
-- C6. Status bar: dòng/cột, ngôn ngữ, encoding, EOL, nhánh git hiện tại.
+- C6. Status bar: đường dẫn đầy đủ của file đang mở (chưa mở file thì là thư mục project; thiếu chỗ thì rút gọn phần đầu), dòng/cột, ngôn ngữ, encoding, EOL, nhánh git hiện tại.
 
 ### D. Tìm kiếm
 - D1. **Go to File (Ctrl+Shift+N / Shift Shift)**: tìm file theo tên (fuzzy, camelHumps), bỏ qua file trong `.gitignore`; gõ `a/b` để khớp theo đường dẫn, thêm `:dòng` để nhảy tới dòng. Query rỗng hiện file mở gần đây. **Recent Files (Ctrl+E)**, chọn sẵn file trước đó.
@@ -122,7 +122,7 @@ Tuỳ chỉnh của người dùng: **Ctrl+W = mở rộng lựa chọn, Ctrl+Sh
 |---|---|
 | Điều hướng | Ctrl+Shift+N / Shift Shift (Go to File), Ctrl+E (Recent Files), Ctrl+Tab · Alt+←/→ (chuyển tab), Alt+F1 (chọn file đang mở trên cây), Ctrl+G (tới dòng — mặc định Monaco) |
 | Cửa sổ | Alt+1 (cây thư mục), Alt+2 (phiên Agent), Alt+F12 (terminal; Ctrl+` cũng được), Ctrl+Shift+T trong terminal (terminal mới), Shift+Esc (ẩn terminal), Esc trên sidebar (về vùng chính), Ctrl+1 / Ctrl+2 (khung AI / editor — riêng của ge) |
-| File | Ctrl+S (lưu tất cả), Ctrl+F4 (đóng tab); trên cây: Alt+Insert (mới), F2 / Shift+F6 (đổi tên), Delete (xoá vào Thùng rác), Ctrl+Shift+C (chép đường dẫn) |
+| File | Ctrl+S (lưu tất cả), Ctrl+F4 (đóng tab); trên cây: Alt+Insert (mới), F2 / Shift+F6 (đổi tên), Delete (xoá vào Thùng rác), Ctrl+C / Ctrl+V (chép / dán file, thư mục), Ctrl+Shift+C (chép đường dẫn) |
 | Sửa | Ctrl+W / Ctrl+Shift+W, Ctrl+D (nhân đôi), Ctrl+Y (xoá dòng), Ctrl+Shift+J (nối dòng), Ctrl+Shift+↑/↓ · Alt+Shift+↑/↓ (di chuyển dòng), Shift+Enter / Ctrl+Alt+Enter (dòng mới dưới / trên), Ctrl+/ · Ctrl+Shift+/ (comment), Ctrl+Shift+U (hoa/thường), Alt+J · Ctrl+Alt+Shift+J (đa con trỏ), Ctrl+Alt+L (định dạng), Ctrl+- / Ctrl+= (gập / mở) |
 | Tìm | Ctrl+F, Ctrl+R (thay thế), F3 / Shift+F3; Ctrl+Shift+F / Ctrl+Shift+R (tìm / thay thế trong project) |
 | Git | Alt+0 (tab Commit), Ctrl+K (commit — focus ô message), Ctrl+Enter trong ô message (Commit), Ctrl+Alt+K (Commit & Push), Ctrl+Shift+K (Push), Ctrl+T (Update Project), Alt+9 (Git Log), Ctrl+D trong tab Commit (diff), Ctrl+Alt+Shift+↓/↑ (thay đổi kế tiếp / trước), Ctrl+Alt+Z (Rollback), F7 / Shift+F7 trong màn hình so sánh |

@@ -4,6 +4,9 @@
 // Mỗi project có MỘT khung AI chính (phiên Claude Code đang hiển thị). Phiên khác của project
 // vẫn có thể chạy ngầm, chọn từ danh sách phiên để đưa lên khung chính.
 import {
+  clipboardReadFiles,
+  clipboardWriteFile,
+  copyPath,
   createDir,
   createFile,
   deletePath,
@@ -12,6 +15,7 @@ import {
   GitInfo,
   listClaudeSessions,
   listFiles,
+  readDir,
   renamePath,
   SessionInfo,
   unwatchRoot,
@@ -555,6 +559,12 @@ export class Workspace {
     );
     if (!isRoot) {
       items.push(
+        { label: 'Sao chép', hint: 'Ctrl+C', action: () => void this.copyEntry(target), separator: true },
+      );
+    }
+    items.push({ label: 'Dán', hint: 'Ctrl+V', action: () => void this.pasteEntry(p, dir), separator: isRoot });
+    if (!isRoot) {
+      items.push(
         { label: 'Đổi tên…', hint: 'F2', action: () => void this.renameEntry(p, target), separator: true },
         { label: 'Xoá', hint: 'Delete', action: () => void this.deleteEntry(p, target) },
       );
@@ -596,6 +606,9 @@ export class Workspace {
       } else if (e.ctrlKey && e.shiftKey && e.key.toLowerCase() === 'c' && sel) {
         void navigator.clipboard.writeText(sel.path);
         toast('Đã sao chép đường dẫn');
+      } else if (e.ctrlKey && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 'c' && sel) void this.copyEntry(sel);
+      else if (e.ctrlKey && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 'v') {
+        if (!e.repeat) void this.pasteEntry(p, dirOfSel);
       } else handled = false;
     }
     if (handled) {
@@ -605,6 +618,63 @@ export class Workspace {
   }
 
   // ---------- Thao tác file ----------
+
+  /** Đưa mục vào clipboard Windows: dán được trên cây, trong Explorer; terminal nhận đường dẫn. */
+  private async copyEntry(entry: TreeEntry) {
+    try {
+      await clipboardWriteFile(entry.path);
+      toast(`Đã sao chép ${entry.isDir ? 'thư mục' : 'file'} "${basename(entry.path)}"`);
+    } catch (e) {
+      toast(String(e), 'error');
+    }
+  }
+
+  /** Dán các file trong clipboard Windows vào `dir`; mục nào trùng tên thì hỏi tên mới. */
+  private async pasteEntry(p: Project, dir: string) {
+    let last: string | null = null;
+    try {
+      const sources = await clipboardReadFiles();
+      if (!sources.length) {
+        toast('Clipboard không có file để dán');
+        return;
+      }
+      // Thư mục vừa chép vẫn đang được chọn: nhân bản nó ngay bên cạnh, không dán vào trong nó
+      if (sources.some((s) => s.isDir && pathKey(s.path) === pathKey(dir))) dir = dirname(dir);
+      const taken = new Set((await readDir(dir, true)).map((x) => x.name.toLowerCase()));
+      for (const src of sources) {
+        const name = await this.pasteName(src, taken);
+        if (!name) continue; // bỏ qua riêng mục này
+        const to = dir.replace(/[\\/]+$/, '') + '\\' + name;
+        try {
+          await copyPath(src.path, to);
+          taken.add(name.toLowerCase());
+          last = to;
+        } catch (e) {
+          toast(`${basename(src.path)}: ${e}`, 'error');
+        }
+      }
+    } catch (e) {
+      toast(String(e), 'error');
+    }
+    if (!last) return;
+    const to = last;
+    p.files = null;
+    // Đợi watcher làm mới cây rồi chọn bản sao
+    window.setTimeout(() => void p.tree.reveal(to), 400);
+  }
+
+  /** Tên khi dán: giữ nguyên nếu chưa bị trùng, không thì hỏi (null = bỏ qua). */
+  private async pasteName(src: TreeEntry, taken: Set<string>): Promise<string | null> {
+    const name = basename(src.path);
+    if (!taken.has(name.toLowerCase())) return name;
+    const dot = src.isDir ? -1 : name.lastIndexOf('.');
+    const stem = dot > 0 ? name.slice(0, dot) : name;
+    const ext = dot > 0 ? name.slice(dot) : '';
+    let suggest = `${stem}-copy`;
+    for (let i = 2; taken.has((suggest + ext).toLowerCase()); i++) suggest = `${stem}-copy${i}`;
+    const input = await promptText(`Đã có "${name}". Tên bản sao`, suggest + ext, suggest.length);
+    return input && input.replace(/\//g, '\\');
+  }
 
   private async newEntry(p: Project, dir: string, isDir: boolean) {
     const name = await promptText(isDir ? 'Thư mục mới' : 'File mới (có thể gồm thư mục con: a/b/c.ts)');
@@ -685,8 +755,12 @@ export class Workspace {
 
   /** Chọn file đang mở trên cây thư mục (Alt+F1). */
   async revealActiveFile() {
+    await this.revealFile(this.editor.activePath);
+  }
+
+  /** Chọn file trên cây thư mục của project đang chọn. */
+  async revealFile(path: string | null) {
     const p = this.active;
-    const path = this.editor.activePath;
     if (!p || !path) return;
     if (p.collapsed) this.setCollapsed(p, false);
     await p.tree.reveal(path);

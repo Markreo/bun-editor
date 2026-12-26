@@ -139,6 +139,62 @@ pub fn rename_path(from: String, to: String) -> Result<(), String> {
     std::fs::rename(&from, &to).map_err(|e| format!("Không đổi tên / di chuyển được: {e}"))
 }
 
+/// Chép đệ quy. Symlink / junction bên trong được tạo lại dưới dạng symlink, không đi theo
+/// (tránh lặp vô hạn, ví dụ `node_modules` của pnpm).
+fn copy_recursive(from: &Path, to: &Path) -> std::io::Result<()> {
+    std::fs::create_dir(to)?;
+    for entry in std::fs::read_dir(from)? {
+        let entry = entry?;
+        let src = entry.path();
+        let dst = to.join(entry.file_name());
+        let kind = entry.file_type()?;
+        if kind.is_symlink() {
+            let link = std::fs::read_link(&src)?;
+            #[cfg(windows)]
+            if std::fs::metadata(&src).is_ok_and(|m| m.is_dir()) {
+                std::os::windows::fs::symlink_dir(link, &dst)?;
+            } else {
+                std::os::windows::fs::symlink_file(link, &dst)?;
+            }
+            #[cfg(unix)]
+            std::os::unix::fs::symlink(link, &dst)?;
+        } else if kind.is_dir() {
+            copy_recursive(&src, &dst)?;
+        } else {
+            std::fs::copy(&src, &dst)?;
+        }
+    }
+    Ok(())
+}
+
+fn copy_sync(from: &str, to: &str) -> Result<(), String> {
+    let (src, dst) = (Path::new(from), Path::new(to));
+    let meta = std::fs::metadata(src).map_err(|e| format!("Không đọc được mục cần chép: {e}"))?;
+    if std::fs::symlink_metadata(dst).is_ok() {
+        return Err("Đã có file / thư mục cùng tên ở đích".into());
+    }
+    if meta.is_dir() && Path::new(&to.to_lowercase()).starts_with(from.to_lowercase()) {
+        return Err("Không chép được thư mục vào chính nó".into());
+    }
+    if let Some(parent) = dst.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("Không tạo được thư mục: {e}"))?;
+    }
+    let result = if meta.is_dir() {
+        copy_recursive(src, dst)
+    } else {
+        std::fs::copy(src, dst).map(|_| ())
+    };
+    result.map_err(|e| format!("Không chép được: {e}"))
+}
+
+/// Chép file / thư mục (không ghi đè). Lỗi giữa chừng thì giữ lại phần đã chép.
+#[tauri::command]
+pub async fn copy_path(from: String, to: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || copy_sync(&from, &to))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
 /// Xoá vào Thùng rác.
 #[tauri::command]
 pub async fn delete_path(path: String) -> Result<(), String> {
@@ -194,4 +250,30 @@ pub async fn write_file(path: String, content: String, bom: bool) -> Result<(), 
     })
     .await
     .map_err(|e| e.to_string())?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn copy_file_and_dir() {
+        let base = std::env::temp_dir().join(format!("ge-copy-test-{}", std::process::id()));
+        let p = |s: &str| base.join(s).to_string_lossy().into_owned();
+        std::fs::create_dir_all(base.join("a/sub")).unwrap();
+        std::fs::write(base.join("a/sub/x.txt"), "xin chào").unwrap();
+
+        copy_sync(&p("a"), &p("b")).unwrap();
+        assert_eq!(std::fs::read_to_string(base.join("b/sub/x.txt")).unwrap(), "xin chào");
+        copy_sync(&p("a/sub/x.txt"), &p("y.txt")).unwrap();
+        assert_eq!(std::fs::read_to_string(base.join("y.txt")).unwrap(), "xin chào");
+
+        // Không ghi đè, không chép vào chính nó; tên chỉ trùng phần đầu thì được
+        assert!(copy_sync(&p("a"), &p("b")).is_err());
+        assert!(copy_sync(&p("a"), &p("a/sub/a")).is_err());
+        assert!(!base.join("a/sub/a").exists());
+        copy_sync(&p("a"), &p("a-copy")).unwrap();
+
+        std::fs::remove_dir_all(&base).unwrap();
+    }
 }

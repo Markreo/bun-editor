@@ -3,7 +3,7 @@ import { getCurrentWindow } from '@tauri-apps/api/window';
 import { open as openDialog } from '@tauri-apps/plugin-dialog';
 import { ptyKillAll, unwatchAll } from './api';
 import { CommitPanel, STATUS_LABEL } from './commit';
-import { EditorManager } from './editor';
+import { CloseScope, EditorManager } from './editor';
 import { openFindInFiles } from './findinfiles';
 import { GitGutter } from './gitgutter';
 import { GitLogPanel } from './gitlog';
@@ -14,7 +14,7 @@ import { lsp } from './lsp';
 import { editorTheme, monaco } from './monaco';
 import { quickPick } from './quickopen';
 import { invoke } from '@tauri-apps/api/core';
-import { basename, pathKey, relative } from './path';
+import { basename, dirname, pathKey, relative } from './path';
 import { settings } from './settings';
 import { TerminalPanel } from './terminal';
 import { choose, el, MenuItem, showMenu, toast } from './ui';
@@ -29,6 +29,7 @@ const LAYOUT_KEY = 'ge.layout';
 const editor = new EditorManager($('editor'), $('tabbar'), {
   onActiveChange(path) {
     workspace?.onActiveFile(path);
+    updateStatusPath();
     // Đóng hết file -> quay về khung AI
     if (!path && !editor.hasTabs()) showView('ai');
   },
@@ -39,6 +40,7 @@ const editor = new EditorManager($('editor'), $('tabbar'), {
     workspace?.onTabsChange(groupKey);
     if (workspace) updateProblems();
   },
+  onTabMenu: showTabMenu,
 });
 
 /** Terminal thường ở panel dưới */
@@ -61,6 +63,15 @@ const ai = new TerminalPanel($('ai-tabs'), $('ai-body'), {
   onOpenLink: openTerminalLink,
 });
 
+/** Thanh trạng thái: đường dẫn file đang mở, chưa mở file thì là thư mục project. */
+function updateStatusPath() {
+  const path = editor.activePath ?? workspace?.active?.root;
+  const s = $('status-left');
+  // <bdi>: khung ngoài là rtl để cắt "…" ở đầu, đường dẫn vẫn đọc từ trái sang
+  s.replaceChildren(el('bdi', '', path ?? 'Chưa mở project'));
+  s.title = path ?? '';
+}
+
 /** Ctrl+click "file:dòng:cột" trong terminal */
 function openTerminalLink(path: string, line?: number, column?: number) {
   void workspace.openPath(path, line ? { lineNumber: line, column: column ?? 1 } : undefined);
@@ -70,7 +81,7 @@ const workspace: Workspace = new Workspace(editor, shells, ai, $('files-view'), 
   onActiveChange(p) {
     // Mỗi project nhớ lần cuối đang xem khung AI hay editor
     showView(p ? viewByProject.get(p.key) ?? 'ai' : 'ai', false);
-    $('status-left').textContent = p?.root ?? 'Chưa mở project';
+    updateStatusPath();
     commitPanel.show(p, p?.git);
     gitLog.show(p, p?.git);
     updateCommitBadge();
@@ -572,6 +583,55 @@ async function showDiff(path: string, opts: { line?: number; file?: GitFile } = 
   } catch (e) {
     toast(`Không mở được so sánh: ${e}`, 'error');
   }
+}
+
+/** Menu chuột phải trên tab file */
+function showTabMenu(path: string, x: number, y: number) {
+  const p = workspace.active;
+  const rel = p ? relative(p.root, path) : path;
+  const inProject = !!p && rel !== path;
+  const items: MenuItem[] = [
+    // Ctrl+F4 đóng tab đang xem nên chỉ nhắc phím ở đúng tab đó
+    { label: 'Đóng', hint: path === editor.activePath ? 'Ctrl+F4' : undefined, action: () => void editor.closeScope(path, 'this') },
+  ];
+  const addClose = (label: string, scope: CloseScope) => {
+    if (editor.countIn(path, scope)) items.push({ label, action: () => void editor.closeScope(path, scope) });
+  };
+  addClose('Đóng các tab khác', 'others');
+  addClose('Đóng các tab bên trái', 'left');
+  addClose('Đóng các tab bên phải', 'right');
+  if (editor.countIn(path, 'others')) addClose('Đóng tất cả', 'all');
+
+  const copy = (text: string) => {
+    void navigator.clipboard.writeText(text);
+    toast('Đã sao chép đường dẫn');
+  };
+  items.push({ label: 'Sao chép đường dẫn', action: () => copy(path), separator: true });
+  if (inProject) items.push({ label: 'Sao chép đường dẫn tương đối', action: () => copy(rel) });
+
+  const key = pathKey(path);
+  const changed = workspace.projectOf(path)?.git?.files.some((f) => pathKey(f.path) === key);
+  const tools: MenuItem[] = [];
+  if (inProject)
+    tools.push({
+      label: 'Chọn trên cây thư mục',
+      hint: path === editor.activePath ? 'Alt+F1' : undefined,
+      action: () => {
+        setMode('files');
+        void workspace.revealFile(path);
+      },
+    });
+  if (changed) tools.push({ label: 'Xem thay đổi (diff)', action: () => void showDiff(path) });
+  if (p) tools.push({ label: 'Mở terminal tại thư mục này', action: () => void workspace.newTerminal(p, dirname(path)) });
+  if (tools.length) tools[0].separator = true;
+  items.push(...tools);
+
+  if (inProject)
+    items.push(
+      { label: 'Đổi tên…', action: () => void workspace.renameFile(path), separator: true },
+      { label: 'Xoá', action: () => void workspace.deleteFile(path) },
+    );
+  showMenu(x, y, items);
 }
 
 const gutter = new GitGutter(editor.editor, {

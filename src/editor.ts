@@ -37,7 +37,12 @@ export interface EditorEvents {
   onStatus(text: string): void;
   /** Danh sách tab / trạng thái chưa lưu của một nhóm thay đổi */
   onTabsChange(groupKey: string): void;
+  /** Chuột phải vào tab */
+  onTabMenu(path: string, x: number, y: number): void;
 }
+
+/** Nhóm tab cần đóng, tính theo tab được chọn */
+export type CloseScope = 'this' | 'others' | 'left' | 'right' | 'all';
 
 type CloseChoice = 'save' | 'discard' | 'cancel';
 
@@ -263,6 +268,10 @@ export class EditorManager {
     tabEl.onauxclick = (e) => {
       if (e.button === 1) void this.close(tab);
     };
+    tabEl.oncontextmenu = (e) => {
+      e.preventDefault();
+      this.events.onTabMenu(tab.path, e.clientX, e.clientY);
+    };
     close.addEventListener('click', (e) => {
       e.stopPropagation();
       void this.close(tab);
@@ -443,6 +452,38 @@ export class EditorManager {
 
   async closeActive() {
     if (this.g.active) await this.close(this.g.active);
+  }
+
+  /** Các tab của nhóm hiện tại thuộc `scope` so với tab đang mở `path`. */
+  private tabsIn(path: string, scope: CloseScope): Tab[] {
+    const tab = this.findIn(this.g, path);
+    if (!tab) return [];
+    const i = this.g.tabs.indexOf(tab);
+    return this.g.tabs.filter(
+      (_, j) =>
+        scope === 'all' ||
+        (scope === 'this' && j === i) ||
+        (scope === 'others' && j !== i) ||
+        (scope === 'left' && j < i) ||
+        (scope === 'right' && j > i),
+    );
+  }
+
+  countIn(path: string, scope: CloseScope) {
+    return this.tabsIn(path, scope).length;
+  }
+
+  /** Đóng nhiều tab; dừng lại nếu người dùng huỷ ở một file chưa lưu. */
+  async closeScope(path: string, scope: CloseScope) {
+    const victims = this.tabsIn(path, scope);
+    const active = this.g.active;
+    if (active && victims.length > 1 && victims.includes(active)) {
+      // Tránh lần lượt hiển thị từng tab sắp đóng: chuyển sang tab được giữ, hoặc đóng tab đang xem sau cùng
+      const keep = this.findIn(this.g, path);
+      if (keep && !victims.includes(keep)) this.activate(keep);
+      else victims.push(...victims.splice(victims.indexOf(active), 1));
+    }
+    for (const t of victims) if (!(await this.close(t))) return;
   }
 
   /** Đóng tab trong nhóm hiện tại. Trả về false nếu người dùng huỷ. */

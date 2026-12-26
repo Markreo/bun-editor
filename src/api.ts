@@ -35,6 +35,12 @@ export const writeFile = (path: string, content: string, bom: boolean) =>
 export const createFile = (path: string) => invoke<void>('create_file', { path });
 export const createDir = (path: string) => invoke<void>('create_dir', { path });
 export const renamePath = (from: string, to: string) => invoke<void>('rename_path', { from, to });
+/** Chép file / thư mục, không ghi đè */
+export const copyPath = (from: string, to: string) => invoke<void>('copy_path', { from, to });
+/** Đưa file / thư mục vào clipboard Windows (dán được trong Explorer), kèm đường dẫn dạng chữ */
+export const clipboardWriteFile = (path: string) => invoke<void>('clipboard_write_file', { path });
+/** File / thư mục trong clipboard Windows (rỗng nếu không có) */
+export const clipboardReadFiles = () => invoke<{ path: string; isDir: boolean }[]>('clipboard_read_files');
 export const deletePath = (path: string) => invoke<void>('delete_path', { path });
 export const listFiles = (root: string) => invoke<string[]>('list_files', { root });
 

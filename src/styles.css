@@ -821,6 +821,7 @@ body.resizing-row iframe {
   white-space: pre;
 }
 #status-left {
+  direction: rtl; /* thiếu chỗ thì cắt phần đầu, giữ lại tên file */
   overflow: hidden;
   text-overflow: ellipsis;
 }
