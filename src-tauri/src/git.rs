@@ -29,14 +29,16 @@ pub struct GitInfo {
     ahead: u32,
     behind: u32,
     files: Vec<GitFile>,
+    /// Thao tác đang dở: "merge" | "rebase" | "cherry-pick" | "revert"
+    op: Option<&'static str>,
 }
 
-fn git(cwd: &Path, args: &[&str]) -> Option<Vec<u8>> {
+pub(crate) fn git(cwd: &Path, args: &[&str]) -> Option<Vec<u8>> {
     let out = git_cmd(cwd, args).output().ok()?;
     out.status.success().then_some(out.stdout)
 }
 
-fn git_cmd(cwd: &Path, args: &[&str]) -> Command {
+pub(crate) fn git_cmd(cwd: &Path, args: &[&str]) -> Command {
     let mut cmd = Command::new("git");
     // --no-optional-locks: không ghi .git/index (tránh tự kích hoạt watcher, không tranh khoá với git của người dùng)
     cmd.arg("--no-optional-locks").arg("-C").arg(cwd).args(args);
@@ -67,11 +69,11 @@ fn classify(x: u8, y: u8) -> char {
 pub async fn git_info(root: String) -> Result<Option<GitInfo>, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let root = PathBuf::from(&root);
-        let Some(top) = git(&root, &["rev-parse", "--show-toplevel"]) else { return Ok(None) };
+        let mut dirs = lines(git(&root, &["rev-parse", "--show-toplevel", "--absolute-git-dir"])).into_iter();
+        let Some(top) = dirs.next() else { return Ok(None) };
         // git trả về "D:/a/b": đổi sang dấu phân cách của hệ điều hành
-        let top = PathBuf::from(
-            String::from_utf8_lossy(&top).trim().replace('/', std::path::MAIN_SEPARATOR_STR),
-        );
+        let top = PathBuf::from(top.replace('/', std::path::MAIN_SEPARATOR_STR));
+        let op = dirs.next().and_then(|d| crate::git_ops::op_in_progress(Path::new(&d)));
 
         let head = git(&root, &["rev-parse", "--verify", "-q", "HEAD"])
             .map(|h| String::from_utf8_lossy(&h).trim().to_string())
@@ -106,7 +108,7 @@ pub async fn git_info(root: String) -> Result<Option<GitInfo>, String> {
                 files.push(GitFile { path: abs(&rel), status, old_path });
             }
         }
-        Ok(Some(GitInfo { top: top.to_string_lossy().into_owned(), head, branch, ahead, behind, files }))
+        Ok(Some(GitInfo { top: top.to_string_lossy().into_owned(), head, branch, ahead, behind, files, op }))
     })
     .await
     .map_err(|e| e.to_string())?
@@ -130,7 +132,7 @@ pub async fn git_head_content(path: String) -> Result<Option<String>, String> {
 }
 
 /// Kết quả lệnh git chạy cho người dùng xem (commit, push): gộp stdout + stderr.
-fn run_visible(cwd: &Path, args: &[&str], skip_hooks: bool, stdin: Option<&str>) -> Result<String, String> {
+pub(crate) fn run_visible(cwd: &Path, args: &[&str], skip_hooks: bool, stdin: Option<&str>) -> Result<String, String> {
     let mut cmd = git_cmd(cwd, args);
     if skip_hooks {
         // Husky v5+ bỏ qua hook khi HUSKY=0 (kèm --no-verify ở lệnh)
@@ -188,22 +190,30 @@ pub async fn git_commit(req: CommitRequest) -> Result<String, String> {
                 .map_err(|_| format!("File nằm ngoài repo: {}", p.display()))?;
             Ok(r.to_string_lossy().replace('\\', "/"))
         };
-        if !req.untracked.is_empty() {
-            let mut args = vec!["add".to_string(), "--".to_string()];
-            for p in &req.untracked {
+        // Đang merge / cherry-pick…: git không cho commit một phần, phải commit cả index (đã có thay đổi của lần gộp)
+        let op = lines(git(&root, &["rev-parse", "--absolute-git-dir"]))
+            .first()
+            .and_then(|d| crate::git_ops::op_in_progress(Path::new(d)));
+        let to_add = if op.is_some() { &req.paths } else { &req.untracked };
+        if !to_add.is_empty() {
+            let mut args: Vec<String> = ["--literal-pathspecs", "add", "-A", "--"].map(String::from).into();
+            for p in to_add {
                 args.push(rel(p)?);
             }
             let args: Vec<&str> = args.iter().map(String::as_str).collect();
             run_visible(&top, &args, false, None)?;
         }
-        let mut args: Vec<String> = vec!["commit".into(), "--cleanup=whitespace".into(), "-F".into(), "-".into()];
+        let mut args: Vec<String> = vec!["--literal-pathspecs".into(), "commit".into(), "--cleanup=whitespace".into(), "-F".into(), "-".into()];
         if req.skip_hooks {
             args.push("--no-verify".into());
         }
         if req.amend {
             args.push("--amend".into());
+            if req.paths.is_empty() {
+                args.push("--only".into()); // chỉ sửa message, không kèm phần đã stage
+            }
         }
-        if !req.paths.is_empty() {
+        if !req.paths.is_empty() && op.is_none() {
             args.push("--".into());
             for p in &req.paths {
                 args.push(rel(p)?);
@@ -240,7 +250,7 @@ pub struct PushInfo {
     commits: Vec<CommitInfo>,
 }
 
-fn lines(out: Option<Vec<u8>>) -> Vec<String> {
+pub(crate) fn lines(out: Option<Vec<u8>>) -> Vec<String> {
     out.map(|o| String::from_utf8_lossy(&o).lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect())
         .unwrap_or_default()
 }
@@ -410,7 +420,7 @@ fn parse_track(track: &str) -> (u32, u32, bool) {
     (ahead, behind, track.trim() == "gone")
 }
 
-fn current_branch(root: &Path) -> Option<String> {
+pub(crate) fn current_branch(root: &Path) -> Option<String> {
     lines(git(root, &["symbolic-ref", "--short", "-q", "HEAD"])).into_iter().next()
 }
 

@@ -1,7 +1,11 @@
 mod clipboard;
 mod fs_cmds;
 mod git;
+mod git_ops;
+mod history;
+mod hooks;
 mod lsp;
+mod nodetool;
 mod pty;
 mod search;
 mod settings;
@@ -9,16 +13,27 @@ mod sessions;
 mod watch;
 
 use std::sync::Arc;
+use tauri_plugin_notification::NotificationExt;
+
+/// Thông báo của Windows (phiên Claude xong / cần trả lời khi cửa sổ không được focus).
+#[tauri::command]
+fn notify(app: tauri::AppHandle, title: String, body: String) -> Result<(), String> {
+    app.notification().builder().title(title).body(body).show().map_err(|e| e.to_string())
+}
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_notification::init())
         .manage(Arc::new(pty::PtyState::default()))
         .manage(watch::WatchState::default())
         .manage(sessions::SessionCache::default())
         .manage(Arc::new(lsp::LspState::default()))
         .manage(search::SearchState::default())
+        .manage(history::HistoryState::default())
+        .manage(hooks::HookState::default())
+        .manage(Arc::new(nodetool::NodeState::default()))
         .invoke_handler(tauri::generate_handler![
             fs_cmds::read_dir,
             fs_cmds::read_file,
@@ -66,6 +81,36 @@ pub fn run() {
             lsp::lsp_send,
             lsp::lsp_stop,
             lsp::lsp_stop_all,
+            notify,
+            fs_cmds::read_binary,
+            fs_cmds::open_url,
+            sessions::search_claude_sessions,
+            hooks::claude_hooks_prepare,
+            history::history_snapshot,
+            history::history_file,
+            history::history_content,
+            history::history_turns,
+            history::history_restore,
+            history::history_deleted,
+            nodetool::node_start,
+            nodetool::node_send,
+            nodetool::node_stop,
+            nodetool::node_stop_all,
+            git_ops::git_rollback,
+            git_ops::git_op_action,
+            git_ops::git_conflict_versions,
+            git_ops::git_resolve,
+            git_ops::git_last_message,
+            git_ops::git_apply_commit,
+            git_ops::git_reset,
+            git_ops::git_stash_list,
+            git_ops::git_stash_push,
+            git_ops::git_stash_action,
+            git_ops::git_file_log,
+            git_ops::git_blame,
+            git_ops::git_worktrees,
+            git_ops::git_worktree_add,
+            git_ops::git_worktree_remove,
         ])
         .run(tauri::generate_context!())
         .expect("Lỗi khi chạy ge");

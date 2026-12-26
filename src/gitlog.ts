@@ -25,6 +25,10 @@ export interface GitLogProject {
 export interface GitLogHooks {
   /** Mở file (bản hiện tại trên đĩa) trong editor */
   openFile(path: string): void;
+  /** Thao tác trên một commit */
+  applyCommit(hash: string, subject: string, action: 'cherry-pick' | 'revert'): void;
+  resetTo(hash: string, subject: string): void;
+  newBranch(from: string): void;
   toggleMax(): void;
   close(): void;
 }
@@ -367,7 +371,11 @@ export class GitLogPanel {
         e.preventDefault();
         this.select(i);
         showMenu(e.clientX, e.clientY, [
-          { label: 'Sao chép hash', action: () => copy(c.hash, 'Đã sao chép hash') },
+          { label: 'Cherry-pick…', action: () => this.hooks.applyCommit(c.hash, c.subject, 'cherry-pick') },
+          { label: 'Revert commit…', action: () => this.hooks.applyCommit(c.hash, c.subject, 'revert') },
+          { label: 'Reset nhánh hiện tại về đây…', action: () => this.hooks.resetTo(c.hash, c.subject) },
+          { label: 'Nhánh mới từ commit này…', action: () => this.hooks.newBranch(c.hash) },
+          { label: 'Sao chép hash', separator: true, action: () => copy(c.hash, 'Đã sao chép hash') },
           { label: 'Sao chép message', action: () => copy(c.subject, 'Đã sao chép message') },
         ]);
       };
@@ -376,6 +384,21 @@ export class GitLogPanel {
     }
     this.listBody.append(frag);
     this.list.style.setProperty('--gl-graph-w', `${Math.min(MAX_LANES, this.maxLanes) * LANE_W + 4}px`);
+  }
+
+  /** Chọn một commit theo hash (từ blame); chuyển sang mọi nhánh và tải thêm nếu cần. */
+  async reveal(hash: string) {
+    const find = () => this.rows.findIndex((r) => r.c.hash === hash);
+    for (let i = 0; i < 100 && (this.loading || !this.rows.length); i++) await new Promise((r) => setTimeout(r, 100));
+    if (find() < 0 && this.project && this.branchSel.value) {
+      this.branchSel.value = '';
+      this.filters.set(this.project.key, '');
+      await this.reload();
+    }
+    for (let i = 0; i < 20 && find() < 0 && !this.exhausted; i++) await this.loadMore();
+    const at = find();
+    if (at < 0) toast(`Không thấy commit ${hash.slice(0, 8)} trong Git Log`);
+    else this.select(at);
   }
 
   private select(i: number) {

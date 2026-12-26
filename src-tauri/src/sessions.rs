@@ -193,3 +193,143 @@ pub async fn list_claude_sessions(
     out.sort_by(|a, b| b.updated.cmp(&a.updated));
     Ok(out)
 }
+
+// ---------- Tìm trong nội dung các phiên ----------
+
+#[derive(Serialize)]
+pub struct SessionHit {
+    /// "user" | "assistant"
+    role: String,
+    /// Đoạn trích quanh chỗ khớp
+    text: String,
+    /// Khoảng khớp trong `text` (UTF-16)
+    start: usize,
+    end: usize,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionMatches {
+    root: String,
+    session: SessionInfo,
+    /// Tổng số tin nhắn khớp (hits chỉ giữ vài đoạn đầu)
+    count: usize,
+    hits: Vec<SessionHit>,
+}
+
+const MAX_HITS: usize = 5;
+
+fn lower(c: char) -> char {
+    c.to_lowercase().next().unwrap_or(c)
+}
+
+/// Đoạn trích quanh chỗ khớp đầu tiên (không phân biệt hoa thường).
+fn excerpt(text: &str, needle: &[char]) -> Option<(String, usize, usize)> {
+    let chars: Vec<char> = text.chars().map(|c| if c.is_whitespace() { ' ' } else { c }).collect();
+    let low: Vec<char> = chars.iter().map(|&c| lower(c)).collect();
+    let at = low.windows(needle.len()).position(|w| w == needle)?;
+    let (from, to) = (at.saturating_sub(50), (at + needle.len() + 110).min(chars.len()));
+    let prefix: String = if from > 0 { "…".into() } else { String::new() };
+    let head: String = prefix + &chars[from..at].iter().collect::<String>();
+    let hit: String = chars[at..at + needle.len()].iter().collect();
+    let tail: String = chars[at + needle.len()..to].iter().collect();
+    let start = head.encode_utf16().count();
+    let end = start + hit.encode_utf16().count();
+    Some((head + &hit + &tail + if to < chars.len() { "…" } else { "" }, start, end))
+}
+
+/// Mọi đoạn chữ của một tin nhắn (bỏ qua tool_use / tool_result).
+fn message_text(v: &Value) -> String {
+    match v.pointer("/message/content") {
+        Some(Value::String(s)) => s.clone(),
+        Some(Value::Array(items)) => items
+            .iter()
+            .filter(|it| it.get("type").and_then(Value::as_str) == Some("text"))
+            .filter_map(|it| it.get("text").and_then(Value::as_str))
+            .collect::<Vec<_>>()
+            .join(" "),
+        _ => String::new(),
+    }
+}
+
+fn search_file(data: &str, needle: &[char]) -> (usize, Vec<SessionHit>) {
+    let mut count = 0;
+    let mut hits = Vec::new();
+    for line in data.lines() {
+        let user = line.contains("\"type\":\"user\"");
+        if !user && !line.contains("\"type\":\"assistant\"") {
+            continue;
+        }
+        let Ok(v) = serde_json::from_str::<Value>(line) else { continue };
+        if v.get("isMeta").and_then(Value::as_bool) == Some(true) {
+            continue;
+        }
+        let Some(role) = v.get("type").and_then(Value::as_str).filter(|r| matches!(*r, "user" | "assistant")) else { continue };
+        if let Some((text, start, end)) = excerpt(&message_text(&v), needle) {
+            count += 1;
+            if hits.len() < MAX_HITS {
+                hits.push(SessionHit { role: role.into(), text, start, end });
+            }
+        }
+    }
+    (count, hits)
+}
+
+/// Tìm trong tin nhắn của mọi phiên thuộc các project `roots` (mới nhất trước).
+#[tauri::command]
+pub async fn search_claude_sessions(roots: Vec<String>, query: String) -> Result<Vec<SessionMatches>, String> {
+    let needle: Vec<char> = query.trim().chars().map(lower).collect();
+    if needle.is_empty() {
+        return Ok(vec![]);
+    }
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut out = Vec::new();
+        for root in roots {
+            let Some(dir) = sessions_dir(&root) else { continue };
+            for e in std::fs::read_dir(&dir).map_err(|e| e.to_string())?.flatten() {
+                let p = e.path();
+                if p.extension().and_then(|x| x.to_str()) != Some("jsonl") {
+                    continue;
+                }
+                let Ok(data) = std::fs::read_to_string(&p) else { continue };
+                let (count, hits) = search_file(&data, &needle);
+                if count == 0 {
+                    continue;
+                }
+                let updated = e
+                    .metadata()
+                    .and_then(|m| m.modified())
+                    .ok()
+                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                    .map_or(0, |d| d.as_millis() as u64);
+                if let Some(session) = parse_session(&p, updated) {
+                    out.push(SessionMatches { root: root.clone(), session, count, hits });
+                }
+            }
+        }
+        out.sort_by(|a, b| b.session.updated.cmp(&a.session.updated));
+        out.truncate(100);
+        Ok(out)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn search_messages() {
+        let data = concat!(
+            r#"{"type":"user","message":{"content":"Sửa lỗi ĐĂNG NHẬP giúp tôi"}}"#, "\n",
+            r#"{"type":"assistant","message":{"content":[{"type":"tool_use","name":"đăng nhập"},{"type":"text","text":"Đã sửa đăng nhập 😀"}]}}"#, "\n",
+            r#"{"type":"user","isMeta":true,"message":{"content":"đăng nhập"}}"#, "\n",
+        );
+        let needle: Vec<char> = "đăng nhập".chars().collect();
+        let (count, hits) = search_file(data, &needle);
+        assert_eq!(count, 2);
+        let u: Vec<u16> = hits[0].text.encode_utf16().collect();
+        assert_eq!(String::from_utf16(&u[hits[0].start..hits[0].end]).unwrap(), "ĐĂNG NHẬP");
+    }
+}

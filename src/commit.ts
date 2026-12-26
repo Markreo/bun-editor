@@ -2,18 +2,27 @@
 // nút Commit / Commit & Push…; hộp thoại Push liệt kê commit sắp push và file của từng commit.
 import {
   CommitInfo,
+  gitApplyCommit,
   gitCommit,
   gitCommitFiles,
   GitFile,
   GitInfo,
+  gitLastMessage,
+  gitOpAction,
+  gitReset,
+  gitResolve,
+  gitRollback,
+  ResetMode,
   gitPush,
   gitPushInfo,
   PushInfo,
 } from './api';
-import { branchPopup, checkoutDialog, newBranchDialog, RunGit, updateCurrentBranch, updateProjectDialog } from './branch';
+import { branchPopup, buttonsRow, checkoutDialog, dialog, newBranchDialog, RunGit, updateCurrentBranch, updateProjectDialog } from './branch';
+import { openConflict } from './conflicts';
+import { stashDialog } from './filehistory';
 import { basename, dirname, pathKey, relative } from './path';
 import { badgeFor } from './tree';
-import { el, MenuItem, showMenu, statusTask, toast, withStatus } from './ui';
+import { choose, el, MenuItem, showMenu, statusTask, toast, withStatus } from './ui';
 
 export interface CommitProject {
   key: string;
@@ -33,6 +42,10 @@ export interface CommitHooks {
   renameFile(path: string): Promise<string | null>;
   /** Xoá file vào Thùng rác (có hỏi lại) */
   deleteFile(path: string): Promise<boolean>;
+  /** Chụp Local History trước khi bỏ thay đổi */
+  snapshot(project: CommitProject): Promise<void>;
+  /** Gửi các file cho phiên Claude (Alt+K) */
+  sendToClaude(paths: string[]): void;
 }
 
 /** Trạng thái riêng của mỗi project (giữ khi chuyển project) */
@@ -66,6 +79,8 @@ const STATUS_TEXT: Record<string, string> = {
 
 export const STATUS_LABEL = STATUS_TEXT;
 
+const OP_TEXT = { merge: 'Merge', rebase: 'Rebase', 'cherry-pick': 'Cherry-pick', revert: 'Revert' };
+
 export class CommitPanel {
   private project: CommitProject | null = null;
   private info: GitInfo | null | undefined;
@@ -80,6 +95,10 @@ export class CommitPanel {
   private commitBtn: HTMLButtonElement;
   private pushBtn: HTMLButtonElement;
   private statusEl: HTMLElement;
+  private amend: HTMLInputElement;
+  /** Message của commit cuối đã nạp khi bật Amend (để biết người dùng có sửa không) */
+  private amendMessage = '';
+  private banner: HTMLElement;
 
   constructor(
     host: HTMLElement,
@@ -99,6 +118,14 @@ export class CommitPanel {
     this.skipHooks.checked = localStorage.getItem(SKIP_KEY) === '1';
     opts.append(this.skipHooks, document.createTextNode('Skip Husky (--no-verify)'));
     opts.title = 'Bỏ qua git hook (pre-commit, commit-msg, pre-push): chạy git với --no-verify và HUSKY=0';
+    const amendLabel = el('label', 'cm-option');
+    this.amend = el('input');
+    this.amend.type = 'checkbox';
+    amendLabel.append(this.amend, document.createTextNode('Amend'));
+    amendLabel.title = 'Gộp vào commit cuối và / hoặc sửa message của nó (git commit --amend)';
+    this.amend.onchange = () => void this.toggleAmend();
+    const optRow = el('div', 'cm-options');
+    optRow.append(amendLabel, opts);
     const buttons = el('div', 'cm-buttons');
     this.commitBtn = el('button', 'primary', 'Commit');
     this.commitBtn.title = 'Commit (Ctrl+Enter)';
@@ -106,8 +133,9 @@ export class CommitPanel {
     this.pushBtn.title = 'Commit rồi mở hộp thoại Push (Ctrl+Alt+K)';
     buttons.append(this.commitBtn, this.pushBtn);
     this.statusEl = el('div', 'cm-status');
-    bottom.append(this.message, opts, buttons, this.statusEl);
-    host.append(this.list, bottom);
+    bottom.append(this.message, optRow, buttons, this.statusEl);
+    this.banner = el('div', 'cm-banner');
+    host.append(this.banner, this.list, bottom);
 
     this.commitBtn.onclick = () => void this.commit(false);
     this.pushBtn.onclick = () => void this.commit(true);
@@ -145,6 +173,7 @@ export class CommitPanel {
     this.project = project;
     this.info = info;
     if (changed) {
+      this.setAmend(false);
       this.message.value = this.state()?.message ?? '';
       this.sel = -1;
     }
@@ -182,6 +211,7 @@ export class CommitPanel {
     const p = this.project;
     this.list.replaceChildren();
     this.rows = [];
+    this.renderBanner();
     const disable = (on: boolean) => {
       this.message.disabled = on;
       this.commitBtn.disabled = on || this.busy;
@@ -267,12 +297,22 @@ export class CommitPanel {
     const i = this.rows.length;
     this.rows.push({ el: rowEl, group, file });
     rowEl.onmousedown = () => this.select(i);
-    rowEl.ondblclick = () => (file ? this.hooks.showDiff(file) : this.toggleGroup(group));
+    rowEl.ondblclick = () => (file ? this.view(file) : this.toggleGroup(group));
     if (file)
       rowEl.oncontextmenu = (e) => {
         e.preventDefault();
         this.select(i);
         this.fileMenu(file, e.clientX, e.clientY);
+      };
+    else if (group === 'changes')
+      rowEl.oncontextmenu = (e) => {
+        e.preventDefault();
+        this.select(i);
+        const files = this.tracked().filter((f) => this.isChecked(f));
+        showMenu(e.clientX, e.clientY, [
+          { label: `Rollback ${files.length} file đã tick…`, hint: 'Ctrl+Alt+Z', action: () => void this.rollback(files) },
+          { label: 'Gửi các file đã tick cho Claude', hint: 'Alt+K', action: () => this.hooks.sendToClaude(files.map((f) => f.path)) },
+        ]);
       };
     this.list.append(rowEl);
   }
@@ -309,6 +349,165 @@ export class CommitPanel {
     this.render();
   }
 
+  /** Nhấn đúp / Enter: file xung đột mở màn hình gộp, còn lại xem diff. */
+  private view(f: GitFile) {
+    if (f.status === 'C') this.merge(f);
+    else this.hooks.showDiff(f);
+  }
+
+  private merge(f: GitFile) {
+    const p = this.project;
+    if (!p || !this.info) return;
+    void this.hooks.saveAll().then(() => openConflict(p.root, f.path, relative(this.info?.top ?? p.root, f.path), () => void this.hooks.refreshGit(p)));
+  }
+
+  /** Thao tác Git đang dở: số xung đột còn lại, Tiếp tục / Bỏ qua / Huỷ. */
+  private renderBanner() {
+    const op = this.info?.op;
+    const conflicts = (this.info?.files ?? []).filter((f) => f.status === 'C');
+    this.banner.style.display = op || conflicts.length ? '' : 'none';
+    if (!op && !conflicts.length) return;
+    const text = conflicts.length ? `${conflicts.length} file xung đột — nhấn đúp để giải quyết` : 'Đã hết xung đột';
+    const row = el('div', 'cm-banner-buttons');
+    const btn = (label: string, title: string, run: () => void, disabled = false) => {
+      const b = el('button', '', label);
+      b.title = title;
+      b.disabled = disabled || this.busy;
+      b.onclick = run;
+      row.append(b);
+    };
+    if (conflicts.length) btn('Giải quyết…', 'Mở file xung đột đầu tiên', () => this.merge(conflicts[0]));
+    if (op) {
+      btn('Tiếp tục', `git ${op} --continue`, () => this.opAction('continue'), conflicts.length > 0);
+      if (op !== 'merge') btn('Bỏ qua commit', `git ${op} --skip`, () => this.opAction('skip'));
+      btn('Huỷ', `git ${op} --abort: quay về trước khi ${op}`, () => this.opAction('abort'));
+    }
+    this.banner.replaceChildren(el('div', 'cm-banner-text', `${op ? `${OP_TEXT[op]} đang dở. ` : ''}${text}`), row);
+  }
+
+  private async opAction(action: 'continue' | 'abort' | 'skip') {
+    const p = this.gitProject();
+    const op = this.info?.op;
+    if (!p || !op) return;
+    if (action !== 'continue') {
+      const what = action === 'abort' ? `Huỷ ${op} và quay về trạng thái trước đó? Phần đã giải quyết sẽ mất.` : `Bỏ hẳn commit đang ${op} này?`;
+      if (!(await confirm(OP_TEXT[op], what, action === 'abort' ? `Huỷ ${op}` : 'Bỏ qua commit'))) return;
+      await this.hooks.snapshot(p);
+    }
+    await this.runGit(`git ${op} --${action}…`, () => gitOpAction(p.root, action), () => (action === 'continue' ? `Đã tiếp tục ${op}` : action === 'abort' ? `Đã huỷ ${op}` : 'Đã bỏ qua commit'));
+  }
+
+  /** Trả file về như ở HEAD (file chưa theo dõi: dùng Xoá). */
+  private async rollback(files: GitFile[]) {
+    const p = this.gitProject();
+    if (!p) return;
+    files = files.filter((f) => f.status !== 'U');
+    if (!files.length) {
+      toast('Không có file nào để rollback (file chưa theo dõi: dùng Xoá)');
+      return;
+    }
+    const added = files.filter((f) => f.status === 'A').length;
+    const what = files.length === 1 ? `"${basename(files[0].path)}"` : `${files.length} file`;
+    const note = added ? `\n${added} file mới chỉ được bỏ khỏi Git, vẫn giữ trên đĩa.` : '';
+    if (!(await confirm('Rollback', `Bỏ mọi thay đổi chưa commit của ${what}, trả về như ở HEAD?${note}`, 'Rollback'))) return;
+    await this.runGit(
+      `Đang rollback ${files.length} file…`,
+      async () => {
+        await this.hooks.snapshot(p);
+        return gitRollback(p.root, files);
+      },
+      () => `Đã rollback ${files.length} file`,
+    );
+    this.list.focus();
+  }
+
+  private setAmend(on: boolean) {
+    this.amend.checked = on;
+    this.commitBtn.textContent = on ? 'Amend Commit' : 'Commit';
+    this.pushBtn.textContent = on ? 'Amend & Push…' : 'Commit & Push…';
+  }
+
+  private async toggleAmend() {
+    const p = this.project;
+    const on = this.amend.checked;
+    this.setAmend(on);
+    const st = this.state();
+    if (!p || !st) return;
+    if (!on) {
+      // Bỏ Amend: xoá message đã nạp nếu chưa sửa
+      if (this.message.value === this.amendMessage) this.message.value = st.message = '';
+      return;
+    }
+    try {
+      const last = await gitLastMessage(p.root);
+      if (this.project !== p || !this.amend.checked) return;
+      this.amendMessage = last;
+      if (!this.message.value.trim()) this.message.value = st.message = last;
+      const g = this.info;
+      if (g?.branch && !g.ahead) this.updateStatus('Commit cuối có thể đã được push: amend xong sẽ phải Force push', true);
+    } catch (e) {
+      this.setAmend(false);
+      toast(String(e), 'error');
+    }
+  }
+
+  stash() {
+    const p = this.gitProject();
+    if (p) stashDialog(p.root, p.name, this.runGit);
+  }
+
+  /** Cherry-pick / Revert một commit (menu Git Log). */
+  async applyCommit(hash: string, subject: string, action: 'cherry-pick' | 'revert') {
+    const p = this.gitProject();
+    if (!p) return;
+    const what = action === 'revert' ? 'Tạo commit mới đảo ngược' : `Chép vào nhánh ${this.info?.branch ?? 'hiện tại'} commit`;
+    if (!(await confirm(OP_TEXT[action], `${what} ${hash.slice(0, 8)} "${subject}"?`, OP_TEXT[action]))) return;
+    await this.runGit(`git ${action} ${hash.slice(0, 8)}…`, () => gitApplyCommit(p.root, hash, action), () => `Đã ${action} ${hash.slice(0, 8)}`);
+  }
+
+  /** Reset nhánh hiện tại về một commit (menu Git Log). */
+  resetTo(hash: string, subject: string) {
+    const p = this.gitProject();
+    if (!p) return;
+    const d = dialog(`Reset ${this.info?.branch ?? 'HEAD'} về ${hash.slice(0, 8)}`, 'branch-new');
+    let mode: ResetMode = 'mixed';
+    const modes = el('div', 'git-reset-modes');
+    for (const [m, label, hint] of [
+      ['soft', 'Soft', 'Giữ file, thay đổi của các commit bị bỏ nằm sẵn trong index'],
+      ['mixed', 'Mixed', 'Giữ file, thay đổi trở thành chưa commit'],
+      ['hard', 'Hard', 'Bỏ hết: file trên đĩa về đúng commit này, MẤT mọi thay đổi chưa commit'],
+    ] as const) {
+      const l = el('label', 'cm-option');
+      const r = el('input');
+      r.type = 'radio';
+      r.name = 'git-reset';
+      r.checked = m === mode;
+      r.onchange = () => (mode = m);
+      const t = el('span');
+      t.append(el('b', '', label), ` — ${hint}`);
+      l.append(r, t);
+      modes.append(l);
+    }
+    const ok = el('button', 'primary', 'Reset');
+    const cancel = el('button', '', 'Huỷ');
+    d.box.append(el('div', 'modal-message', subject), modes, buttonsRow(ok, cancel));
+    const submit = () => {
+      d.close();
+      void this.runGit(
+        `git reset --${mode}…`,
+        async () => {
+          if (mode === 'hard') await this.hooks.snapshot(p);
+          return gitReset(p.root, hash, mode);
+        },
+        () => `Đã reset về ${hash.slice(0, 8)}`,
+      );
+    };
+    ok.onclick = submit;
+    cancel.onclick = d.close;
+    d.onEnter = submit;
+    ok.focus();
+  }
+
   private open(f: GitFile) {
     if (f.status === 'D') {
       toast('File đã bị xoá');
@@ -321,7 +520,27 @@ export class CommitPanel {
     const deleted = f.status === 'D';
     const items: MenuItem[] = [];
     if (!deleted) items.push({ label: 'Mở trong editor', hint: 'F4', action: () => this.open(f) });
-    items.push({ label: 'Show Diff', hint: 'Ctrl+D', action: () => this.hooks.showDiff(f) });
+    if (f.status === 'C') {
+      const p = this.project;
+      const side = (how: 'ours' | 'theirs', label: string) =>
+        items.push({
+          label,
+          action: () => {
+            if (!p) return;
+            void gitResolve(p.root, f.path, how).then(
+              () => this.hooks.refreshGit(p),
+              (e) => toast(String(e), 'error'),
+            );
+          },
+        });
+      items.push({ label: 'Giải quyết xung đột…', hint: 'Enter', action: () => this.merge(f) });
+      const rebase = this.info?.op === 'rebase';
+      side(rebase ? 'theirs' : 'ours', 'Lấy hẳn bản của bạn');
+      side(rebase ? 'ours' : 'theirs', rebase ? 'Lấy hẳn bản của nhánh đích' : 'Lấy hẳn bản của họ');
+    }
+    items.push({ label: 'Show Diff', hint: 'Ctrl+D', action: () => this.hooks.showDiff(f), separator: f.status === 'C' });
+    if (f.status !== 'U') items.push({ label: 'Rollback…', hint: 'Ctrl+Alt+Z', action: () => void this.rollback([f]) });
+    if (!deleted) items.push({ label: 'Gửi cho Claude', hint: 'Alt+K', action: () => this.hooks.sendToClaude([f.path]) });
     if (!deleted) {
       items.push(
         { label: 'Đổi tên…', hint: 'F2', action: () => void this.rename(f), separator: true },
@@ -382,6 +601,10 @@ export class CommitPanel {
         const files = r.group === 'changes' ? this.tracked() : this.unversioned();
         this.checkGroup(r.group, !files.every((f) => this.isChecked(f)));
       }
+    } else if (e.ctrlKey && e.altKey && !e.shiftKey && e.key.toLowerCase() === 'z' && r) {
+      void this.rollback(r.file ? [r.file] : this.tracked().filter((f) => this.isChecked(f)));
+    } else if (e.key === 'Enter' && r?.file) {
+      this.view(r.file);
     } else if ((e.key === 'Enter' || (e.key.toLowerCase() === 'd' && e.ctrlKey)) && r) {
       // WebStorm: nhấn đúp / Enter / Ctrl+D = xem diff, F4 = mở file
       if (r.file) this.hooks.showDiff(r.file);
@@ -408,6 +631,18 @@ export class CommitPanel {
     }
   }
 
+  hasListFocus() {
+    return this.list.contains(document.activeElement);
+  }
+
+  /** File ở dòng đang chọn (dòng nhóm: các file đã tick) — cho Alt+K. */
+  selectedPaths() {
+    const r = this.rows[this.sel];
+    if (!r) return [];
+    if (r.file) return [r.file.path];
+    return (r.group === 'changes' ? this.tracked() : this.unversioned()).filter((f) => this.isChecked(f)).map((f) => f.path);
+  }
+
   focusMessage() {
     this.message.focus();
   }
@@ -422,7 +657,16 @@ export class CommitPanel {
     if (!p || !this.info || this.busy) return;
     const msg = this.message.value.trim();
     const files = this.selectedFiles();
-    if (!files.length) {
+    const amend = this.amend.checked;
+    if (files.some((f) => f.status === 'C')) {
+      this.updateStatus('Còn file xung đột chưa giải quyết', true);
+      return;
+    }
+    if (amend && this.info.op) {
+      this.updateStatus(`Không amend được khi đang ${this.info.op}`, true);
+      return;
+    }
+    if (!files.length && !amend) {
       this.updateStatus('Chưa chọn file nào để commit', true);
       return;
     }
@@ -449,16 +693,17 @@ export class CommitPanel {
           paths,
           untracked: files.filter((f) => f.status === 'U').map((f) => f.path),
           skipHooks: this.skipHooks.checked,
-          amend: false,
+          amend,
         }),
       );
       this.message.value = '';
+      this.setAmend(false);
       const st = this.states.get(p.key);
       if (st) {
         st.message = '';
         st.checkedNew.clear();
       }
-      toast(`Đã commit ${files.length} file: ${msg.split('\n')[0]}`);
+      toast(`${amend ? 'Đã amend' : `Đã commit ${files.length} file`}: ${msg.split('\n')[0]}`);
       this.busy = false;
       await this.hooks.refreshGit(p);
       if (push) this.openPush();
@@ -505,7 +750,7 @@ export class CommitPanel {
     } catch (e) {
       endTask();
       const text = String(e);
-      showOutput(/CONFLICT|conflict/.test(text) ? 'Có xung đột — sửa file xung đột rồi commit (hoặc git merge/rebase --abort)' : 'Git thất bại', text);
+      showOutput(/CONFLICT|conflict/.test(text) ? 'Có xung đột — mở tab Commit, nhấn đúp file xung đột để giải quyết rồi bấm Tiếp tục' : 'Git thất bại', text);
     }
     this.busy = false;
     await this.hooks.refreshGit(p);
@@ -514,9 +759,9 @@ export class CommitPanel {
     return ok;
   };
 
-  newBranch() {
+  newBranch(from?: string) {
     const p = this.gitProject();
-    if (p) void newBranchDialog(p, this.runGit);
+    if (p) void newBranchDialog(p, this.runGit, from);
   }
 
   /** Update Project (Ctrl+T): fetch rồi merge/rebase nhánh hiện tại với upstream. */
@@ -571,6 +816,12 @@ export class CommitPanel {
     void openPushDialog(p, this.skipHooks.checked, () => this.hooks.refreshGit(p), branch);
   }
 }
+
+const confirm = (title: string, message: string, ok: string) =>
+  choose(title, message, [
+    { label: ok, value: true, primary: true },
+    { label: 'Huỷ', value: false },
+  ], false);
 
 function byPath(a: GitFile, b: GitFile) {
   return a.path.localeCompare(b.path);

@@ -12,7 +12,7 @@ import {
   gitUpdateBranch,
   gitUpdateProject,
 } from './api';
-import { choose, el, withStatus } from './ui';
+import { choose, coveredByPopup, el, withStatus } from './ui';
 
 export interface BranchProject {
   root: string;
@@ -32,7 +32,7 @@ function rebaseMode() {
 }
 
 /** Bộ khung hộp thoại: Esc / click ra ngoài để đóng, Enter để xác nhận. */
-function dialog(title: string, cls: string) {
+export function dialog(title: string, cls: string) {
   const prevFocus = document.activeElement as HTMLElement | null;
   const backdrop = el('div', 'modal-backdrop');
   const box = el('div', `modal git-dialog ${cls}`);
@@ -46,6 +46,7 @@ function dialog(title: string, cls: string) {
     prevFocus?.focus();
   };
   const onKey = (e: KeyboardEvent) => {
+    if (coveredByPopup(backdrop)) return;
     let handled = true;
     if (e.key === 'Escape') close();
     else if (e.key === 'Enter' && !(e.target instanceof HTMLButtonElement) && !(e.target instanceof HTMLSelectElement))
@@ -71,7 +72,7 @@ function dialog(title: string, cls: string) {
   };
 }
 
-function buttonsRow(...buttons: HTMLButtonElement[]) {
+export function buttonsRow(...buttons: HTMLButtonElement[]) {
   const row = el('div', 'modal-buttons');
   row.append(...buttons);
   return row;

@@ -18,6 +18,7 @@
           <i class="codicon codicon-git-branch"></i><span id="tb-branch-name"></span><span id="tb-branch-track" class="tb-track"></span><i class="codicon codicon-chevron-down"></i>
         </button>
         <div class="tb-drag"></div>
+        <div id="tb-run" class="tb-run" style="display: none"></div>
         <div class="tb-controls">
           <button id="tb-min" title="Thu nhỏ"><i class="codicon codicon-chrome-minimize"></i></button>
           <button id="tb-max" title="Phóng to"><i class="codicon codicon-chrome-maximize"></i></button>
@@ -47,6 +48,9 @@
             <div class="actions">
               <button id="btn-open" title="Thêm project (Ctrl+O)"><i class="codicon codicon-new-folder"></i></button>
               <button id="btn-ignored" class="files-only" title="Hiện/ẩn file bị .gitignore"><i class="codicon codicon-eye-closed"></i></button>
+              <button id="btn-search-sessions" class="agents-only" title="Tìm trong nội dung các phiên (Ctrl+F)"><i class="codicon codicon-search"></i></button>
+              <button id="btn-worktree" class="agents-only" title="Phiên Claude mới trong worktree riêng"><i class="codicon codicon-repo-forked"></i></button>
+              <button id="btn-stash" class="commit-only" title="Stash thay đổi / xem stash đã lưu"><i class="codicon codicon-git-stash"></i></button>
               <button id="btn-new-branch" class="commit-only" title="Tạo nhánh mới"><i class="codicon codicon-git-branch-create"></i></button>
               <button id="btn-update-project" title="Update Project (Ctrl+T): kéo code mới của nhánh hiện tại"><i class="codicon codicon-repo-pull"></i></button>
               <button id="btn-refresh" title="Làm mới"><i class="codicon codicon-refresh"></i></button>
@@ -68,8 +72,10 @@
                 <i class="codicon codicon-sparkle"></i>
                 <span id="ai-title-text">Claude Code</span>
                 <span id="ai-project" class="ai-project"></span>
+                <span id="ai-state" class="ai-state"></span>
               </span>
               <div class="actions">
+                <button id="btn-ai-turns" title="Thay đổi theo lượt AI: xem và hoàn tác (Alt+3)"><i class="codicon codicon-diff-multiple"></i></button>
                 <button id="btn-ai-new" title="Phiên Claude mới"><i class="codicon codicon-add"></i></button>
                 <button id="btn-ai-list" title="Danh sách phiên (Ctrl+Shift+A)"><i class="codicon codicon-history"></i></button>
                 <button id="btn-ai-stop" title="Dừng phiên đang hiển thị"><i class="codicon codicon-debug-stop"></i></button>

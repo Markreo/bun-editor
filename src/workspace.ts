@@ -3,7 +3,10 @@
 //
 // Mỗi project có MỘT khung AI chính (phiên Claude Code đang hiển thị). Phiên khác của project
 // vẫn có thể chạy ngầm, chọn từ danh sách phiên để đưa lên khung chính.
+import { listen } from '@tauri-apps/api/event';
 import {
+  ClaudeHookEvent,
+  claudeHooksPrepare,
   clipboardReadFiles,
   clipboardWriteFile,
   copyPath,
@@ -13,6 +16,9 @@ import {
   FsBatch,
   gitInfo,
   GitInfo,
+  gitWorktreeAdd,
+  gitWorktreeRemove,
+  gitWorktrees,
   listClaudeSessions,
   listFiles,
   readDir,
@@ -20,14 +26,17 @@ import {
   SessionInfo,
   unwatchRoot,
   watchRoot,
+  Worktree,
 } from './api';
+import { buttonsRow, dialog } from './branch';
 import { EditorManager, GroupState } from './editor';
 import { lsp, Target } from './lsp';
 import { basename, dirname, pathKey, relative } from './path';
 import { fuzzy, quickPick, searchFiles, splitLine } from './quickopen';
-import { TerminalPanel } from './terminal';
+import { settings } from './settings';
+import { AgentState, TerminalPanel, TermSession } from './terminal';
 import { FileTree, TreeEntry } from './tree';
-import { choose, el, MenuItem, promptText, showMenu, toast } from './ui';
+import { choose, el, MenuItem, promptText, showMenu, toast, withStatus } from './ui';
 
 export type SidebarMode = 'files' | 'agents' | 'commit';
 
@@ -42,6 +51,8 @@ export interface Project {
   agentsBody: HTMLElement;
   collapsed: boolean;
   sessions: SessionInfo[];
+  /** Các worktree khác của repo (không gồm thư mục đang mở) */
+  worktrees: Worktree[];
   sessionsLoaded: boolean;
   showAllSessions: boolean;
   /** Đã kích hoạt trong lần chạy này (đã khôi phục tab đã lưu) */
@@ -68,16 +79,39 @@ interface Persisted {
   terms: Record<string, string[]>;
 }
 
+/** Thứ gửi cho Claude: file (kèm khoảng dòng, ghi chú) */
+export interface ClaudeRef {
+  path: string;
+  from?: number;
+  to?: number;
+  note?: string;
+}
+
+export const STATE_TEXT: Record<AgentState, string> = {
+  idle: '',
+  working: 'đang chạy',
+  waiting: 'chờ bạn trả lời',
+  done: 'đã xong',
+  error: 'dừng vì lỗi',
+};
+
 const MAX_RECENT_FILES = 50;
 
 export interface WorkspaceHooks {
   onActiveChange(project: Project | null): void;
   setTerminalVisible(visible: boolean): void;
-  onAgentsRunningChange(total: number): void;
+  onAgentsRunningChange(total: number, waiting: number): void;
+  /** Phiên Claude vừa xong / cần trả lời / lỗi */
+  onAgentAttention(project: Project, title: string, session: TermSession): void;
+  /** File trong project thay đổi trên đĩa (rỗng = quá nhiều, không rõ file nào) */
+  onFiles(project: Project, paths: string[]): void;
+  onClosed(project: Project): void;
+  /** Mục thêm vào menu chuột phải của một file / thư mục (lịch sử, gửi Claude) */
+  pathMenu(path: string, isDir: boolean): MenuItem[];
   /** Vẽ nội dung khung AI khi project chưa có phiên nào đang hiển thị */
   renderAiPlaceholder(project: Project | null): void;
   /** Tiêu đề khung AI thay đổi (null = không có phiên) */
-  onAiChange(title: string | null): void;
+  onAiChange(title: string | null, state: AgentState): void;
   /** Vùng chính hiển thị khung AI hay editor */
   showView(view: 'ai' | 'editor'): void;
   /** Nhánh Git của project đang chọn */
@@ -121,6 +155,7 @@ export class Workspace {
     window.addEventListener('focus', () => {
       if (this.active) this.scheduleGit(this.active, 0);
     });
+    void listen<ClaudeHookEvent>('claude-hook', (e) => this.onClaudeHook(e.payload));
     // Làm mới danh sách phiên của project đang chọn (để cập nhật tiêu đề phiên, phiên mới)
     window.setInterval(() => {
       if (document.visibilityState === 'visible' && this.active) void this.refreshSessions(this.active);
@@ -183,7 +218,7 @@ export class Workspace {
     this.shells.setProject('');
     this.ai.setProject('');
     this.hooks.renderAiPlaceholder(null);
-    this.hooks.onAiChange(null);
+    this.hooks.onAiChange(null, 'idle');
     this.hooks.onActiveChange(null);
   }
 
@@ -226,6 +261,7 @@ export class Workspace {
       agentsBody: el('div', 'project-body agent-list'),
       collapsed: true,
       sessions: [],
+      worktrees: [],
       sessionsLoaded: false,
       showAllSessions: false,
       visited: false,
@@ -288,7 +324,7 @@ export class Workspace {
     this.renderAiHeader();
     this.hooks.onActiveChange(p);
     this.hooks.onGitBranch(p.gitBranch);
-    void this.refreshSessions(p);
+    void this.refreshWorktrees(p);
     this.scheduleGit(p, 0);
 
     if (!p.visited) {
@@ -359,6 +395,7 @@ export class Workspace {
     const idx = this.projects.indexOf(p);
     this.projects.splice(idx, 1);
     this.syncLsp();
+    this.hooks.onClosed(p);
     if (this.active === p) {
       this.active = null;
       const next = this.projects[idx] ?? this.projects[idx - 1];
@@ -399,7 +436,7 @@ export class Workspace {
     };
     btn('sparkle', 'Phiên Claude mới', () => void this.newAgentSession(p));
     if (mode === 'files') btn('terminal', 'Terminal mới', () => void this.newTerminal(p));
-    else btn('refresh', 'Làm mới danh sách phiên', () => void this.refreshSessions(p));
+    else btn('refresh', 'Làm mới danh sách phiên', () => void this.refreshWorktrees(p));
     btn('close', 'Đóng project', () => void this.close(p));
 
     h.append(twist, name, branch, badges, actions);
@@ -411,6 +448,7 @@ export class Workspace {
       e.preventDefault();
       showMenu(e.clientX, e.clientY, [
         { label: 'Phiên Claude mới', action: () => void this.newAgentSession(p) },
+        { label: 'Phiên Claude mới trong worktree…', action: () => this.newWorktreeSession(p) },
         { label: 'Terminal mới', action: () => void this.newTerminal(p) },
         { label: 'Sao chép đường dẫn', action: () => void navigator.clipboard.writeText(p.root) },
         { label: 'Đóng project', action: () => void this.close(p) },
@@ -460,17 +498,21 @@ export class Workspace {
   /** Cập nhật đánh dấu project đang chọn và các huy hiệu (file chưa lưu, agent đang chạy). */
   updateHeaders() {
     let totalAgents = 0;
+    let totalWaiting = 0;
     for (const p of this.projects) {
       const dirty = this.editor.dirtyCount(p.key);
       const agents = this.ai.runningAgents(p.key).size;
+      const waiting = this.ai.waitingCount(p.key);
       totalAgents += agents;
+      totalWaiting += waiting;
       for (const h of [p.filesHeader, p.agentsHeader]) {
         h.classList.toggle('active', p === this.active);
         const b = h.querySelector('.project-badges')!;
         b.replaceChildren();
         if (agents) {
           const s = el('span', 'badge-agents', `✳ ${agents}`);
-          s.title = `${agents} phiên Claude đang chạy`;
+          s.title = `${agents} phiên Claude đang mở${waiting ? `, ${waiting} phiên chờ bạn trả lời` : ''}`;
+          s.classList.toggle('waiting', waiting > 0);
           b.append(s);
         }
         if (dirty) {
@@ -480,7 +522,7 @@ export class Workspace {
         }
       }
     }
-    this.hooks.onAgentsRunningChange(totalAgents);
+    this.hooks.onAgentsRunningChange(totalAgents, totalWaiting);
   }
 
   // ---------- Sự kiện từ editor / terminal ----------
@@ -521,6 +563,7 @@ export class Workspace {
       // Commit / checkout / add từ terminal hoặc AI
       this.scheduleGit(p, 200);
     }
+    if (batch.paths.length || batch.overflow) this.hooks.onFiles(p, batch.overflow ? [] : batch.paths);
     if (p.tree.loadedOnce) p.tree.onFsBatch(batch);
     const paths = batch.overflow
       ? this.editor.allOpenPaths().filter((x) => this.projectOf(x) === p)
@@ -569,6 +612,8 @@ export class Workspace {
         { label: 'Xoá', hint: 'Delete', action: () => void this.deleteEntry(p, target) },
       );
     }
+    const extra = this.hooks.pathMenu(target.path, target.isDir);
+    if (extra.length) items.push({ ...extra[0], separator: true }, ...extra.slice(1));
     items.push({ label: 'Mở terminal tại đây', action: () => void this.newTerminal(p, dir), separator: true });
     if (atRoot) {
       items.push({ label: 'Phiên Claude mới', action: () => void this.newAgentSession(p) });
@@ -776,6 +821,8 @@ export class Workspace {
 
   /** Đọc lại trạng thái Git ngay (sau commit / push). */
   async refreshGitNow(p: Project) {
+    // Lượt đọc đang chạy có thể bắt đầu trước thay đổi vừa rồi: chờ xong rồi đọc lại
+    while (p.gitRunning) await new Promise((r) => setTimeout(r, 30));
     window.clearTimeout(p.gitTimer);
     await this.refreshGit(p);
   }
@@ -836,6 +883,11 @@ export class Workspace {
     }
   }
 
+  /** Danh sách file của project (tương đối với gốc). */
+  async fileList(p: Project): Promise<string[]> {
+    return (p.files ??= await listFiles(p.root));
+  }
+
   /** Recent Files (Ctrl+E). */
   recentFiles() {
     const p = this.active;
@@ -881,22 +933,35 @@ export class Workspace {
 
   // ---------- Phiên AI (khung chính) ----------
 
-  async newAgentSession(p: Project | null = this.active) {
+  /** Lệnh chạy Claude Code, kèm file settings có hook để app biết trạng thái và chụp trước / sau mỗi lượt. */
+  private async claudeCommand(args: string, id: string, cwd: string) {
+    try {
+      const file = await claudeHooksPrepare(id, cwd, settings.current['history.enabled']);
+      return `claude ${args} --settings "${file}"`;
+    } catch (e) {
+      toast(`Phiên này sẽ không báo trạng thái: ${e}`, 'error');
+      return `claude ${args}`;
+    }
+  }
+
+  /** `cwd`: thư mục chạy (mặc định gốc project; worktree khác cho phiên tách riêng). */
+  async newAgentSession(p: Project | null = this.active, cwd = p?.root ?? ''): Promise<TermSession | null> {
     if (!p) {
       toast('Hãy mở một project trước');
-      return;
+      return null;
     }
     await this.activate(p, false);
     this.hooks.showView('ai');
     const id = crypto.randomUUID();
     this.store.ai[p.key] = id;
     this.persist();
-    await this.ai.create(p.key, p.root, {
-      command: `claude --session-id ${id}`,
+    const s = await this.ai.create(p.key, cwd, {
+      command: await this.claudeCommand(`--session-id ${id}`, id, cwd),
       agentId: id,
       title: 'Phiên Claude mới',
     });
     this.renderAgents(p);
+    return s;
   }
 
   /** Đưa một phiên lên khung AI chính (tiếp tục phiên nếu chưa chạy). */
@@ -906,14 +971,184 @@ export class Workspace {
     this.store.ai[p.key] = s.id;
     this.persist();
     if (!this.ai.activateAgent(p.key, s.id)) {
-      await this.ai.create(p.key, p.root, {
-        command: `claude --resume ${s.id}`,
+      const cwd = s.cwd ?? p.root;
+      await this.ai.create(p.key, cwd, {
+        command: await this.claudeCommand(`--resume ${s.id}`, s.id, cwd),
         agentId: s.id,
         title: s.title,
       });
     }
     this.renderAiHeader();
     this.renderAgents(p);
+  }
+
+  /** Sự kiện hook của Claude Code: cập nhật trạng thái phiên. */
+  private onClaudeHook(ev: ClaudeHookEvent) {
+    const s = this.ai.byHook(ev.agentId);
+    const p = s && this.projects.find((x) => x.key === s.project);
+    if (!s || !p) return;
+    // /clear, /resume trong phiên: Claude chuyển sang id khác
+    if (ev.sessionId && ev.sessionId !== s.agentId && ev.event !== 'SessionEnd') {
+      if (this.store.ai[p.key] === s.agentId) this.store.ai[p.key] = ev.sessionId;
+      s.agentId = ev.sessionId;
+      this.persist();
+      void this.refreshSessions(p);
+    }
+    let next: AgentState = s.state;
+    switch (ev.event) {
+      case 'UserPromptSubmit':
+        next = 'working';
+        break;
+      case 'PostToolUse':
+      case 'PostToolUseFailure':
+        // Sau khi đã xong, việc chạy nền vẫn có thể gửi sự kiện: giữ "đã xong"
+        if (s.state !== 'done') next = 'working';
+        break;
+      case 'PermissionRequest':
+      case 'PreToolUse':
+        next = 'waiting';
+        break;
+      case 'Notification':
+        if (/permission|elicitation|needs_input/.test(ev.detail)) next = 'waiting';
+        break;
+      case 'Stop':
+        next = 'done';
+        break;
+      case 'StopFailure':
+        next = 'error';
+        break;
+      case 'Interrupt':
+      case 'SessionEnd':
+        next = 'idle';
+    }
+    if (next === s.state) return;
+    s.state = next;
+    if (next === 'waiting' || next === 'done' || next === 'error') this.hooks.onAgentAttention(p, this.sessionTitle(p, s.agentId), s);
+    this.updateHeaders();
+    this.renderAgents(p);
+    if (p === this.active) this.renderAiHeader();
+  }
+
+  /** Chèn file / khoảng dòng vào ô nhập của phiên đang hiển thị (chưa có phiên thì mở phiên mới). */
+  async sendToClaude(refs: ClaudeRef[]) {
+    const p = this.active;
+    if (!p || !refs.length) return;
+    await this.editor.saveAllAuto(); // Claude đọc file trên đĩa
+    let s = this.ai.activeFor(p.key);
+    if (!s || s.exited || !s.agentId) s = await this.newAgentSession(p);
+    if (!s) return;
+    const cwd = s.cwd;
+    const text = refs
+      .map((r) => {
+        const lines = r.from ? `#L${r.from}${r.to && r.to !== r.from ? `-${r.to}` : ''}` : '';
+        const rel = (relative(cwd, r.path) || '.').replace(/\\/g, '/') + lines;
+        return (/\s/.test(rel) ? `@"${rel}"` : `@${rel}`) + (r.note ? ` ${r.note}` : '');
+      })
+      .join(refs.some((r) => r.note) ? '\n' : ' ');
+    this.hooks.showView('ai');
+    if (!(await this.ai.paste(s, text + ' '))) {
+      void navigator.clipboard.writeText(text);
+      toast('Phiên Claude chưa sẵn sàng — nội dung đã được chép vào clipboard', 'error');
+    }
+  }
+
+  /** Thư mục của phiên đang hiển thị (worktree hoặc gốc project). */
+  sessionRoot(p: Project) {
+    return this.ai.activeFor(p.key)?.cwd ?? p.root;
+  }
+
+  // ---------- Worktree ----------
+
+  private async refreshWorktrees(p: Project) {
+    try {
+      const inside = (dir: string) => p.key === pathKey(dir) || p.key.startsWith(pathKey(dir) + '\\');
+      p.worktrees = (await gitWorktrees(p.root)).filter((w) => !w.main && !inside(w.path));
+    } catch {
+      p.worktrees = [];
+    }
+    await this.refreshSessions(p);
+  }
+
+  newWorktreeSession(p: Project | null = this.active) {
+    if (!p) return;
+    if (!p.git) {
+      toast('Project không nằm trong repo Git');
+      return;
+    }
+    const d = dialog('Phiên Claude trong worktree mới', 'branch-new');
+    const name = el('input', 'modal-input');
+    name.spellcheck = false;
+    name.value = 'claude/';
+    const env = el('label', 'cm-option');
+    const copyEnv = el('input');
+    copyEnv.type = 'checkbox';
+    copyEnv.checked = true;
+    env.append(copyEnv, 'Chép các file .env* bị gitignore sang worktree');
+    const ok = el('button', 'primary', 'Tạo và mở phiên');
+    const cancel = el('button', '', 'Huỷ');
+    d.box.append(
+      el(
+        'div',
+        'modal-message',
+        `Tạo nhánh mới từ commit hiện tại của ${p.git.branch ?? 'HEAD'} trong thư mục riêng cạnh repo, để phiên này không đụng tới file bạn đang sửa. Thay đổi chưa commit và node_modules không được mang theo.`,
+      ),
+      name,
+      env,
+      buttonsRow(ok, cancel),
+    );
+    const submit = async () => {
+      const branch = name.value.trim().replace(/\s+/g, '-');
+      if (!branch || branch.endsWith('/')) return name.focus();
+      d.close();
+      try {
+        const path = await withStatus(`Đang tạo worktree ${branch}…`, gitWorktreeAdd(p.root, branch, '', copyEnv.checked));
+        await this.refreshWorktrees(p);
+        await this.newAgentSession(p, path);
+      } catch (e) {
+        toast(String(e), 'error');
+      }
+    };
+    ok.onclick = () => void submit();
+    cancel.onclick = d.close;
+    d.onEnter = () => void submit();
+    name.focus();
+    name.setSelectionRange(name.value.length, name.value.length);
+  }
+
+  private async removeWorktree(p: Project, w: Worktree) {
+    if (this.ai.usesDir(w.path) || this.shells.usesDir(w.path)) {
+      toast('Còn phiên / terminal đang chạy trong worktree này — hãy dừng trước', 'error');
+      return;
+    }
+    const ask = (message: string, label: string) =>
+      choose('Xoá worktree', message, [
+        { label, value: true, primary: true },
+        { label: 'Huỷ', value: false },
+      ], false);
+    if (!(await ask(`Xoá thư mục ${w.path}?\nNhánh ${w.branch ?? ''} và các commit của nó vẫn còn.`, 'Xoá worktree'))) return;
+    try {
+      try {
+        await withStatus('Đang xoá worktree…', gitWorktreeRemove(p.root, w.path, false));
+      } catch (e) {
+        if (!/modified or untracked/.test(String(e))) throw e;
+        if (!(await ask(`Worktree còn thay đổi CHƯA COMMIT (${w.path}). Xoá là mất hẳn các thay đổi này.`, 'Vẫn xoá'))) return;
+        await withStatus('Đang xoá worktree…', gitWorktreeRemove(p.root, w.path, true));
+      }
+      toast('Đã xoá worktree');
+    } catch (e) {
+      toast(String(e), 'error');
+    }
+    await this.refreshWorktrees(p);
+  }
+
+  private worktreeMenu(p: Project, w: Worktree): MenuItem[] {
+    return [
+      { label: 'Phiên Claude mới ở đây', action: () => void this.newAgentSession(p, w.path) },
+      { label: 'Terminal ở đây', action: () => void this.newTerminal(p, w.path) },
+      { label: 'Mở như một project', action: () => void this.add(w.path) },
+      { label: 'Sao chép đường dẫn', action: () => void navigator.clipboard.writeText(w.path) },
+      { label: 'Xoá worktree…', action: () => void this.removeWorktree(p, w), separator: true },
+    ];
   }
 
   /** Dừng phiên đang hiển thị trong khung AI. */
@@ -941,7 +1176,7 @@ export class Workspace {
     if (this.active && this.ai.activeFor(this.active.key)) this.ai.focus();
   }
 
-  private sessionTitle(p: Project, id: string | null) {
+  sessionTitle(p: Project, id: string | null) {
     if (!id) return 'Claude Code';
     return p.sessions.find((s) => s.id === id)?.title ?? 'Phiên Claude mới';
   }
@@ -949,25 +1184,29 @@ export class Workspace {
   private renderAiHeader() {
     const p = this.active;
     const s = p && this.ai.activeFor(p.key);
-    this.hooks.onAiChange(p && s ? this.sessionTitle(p, s.agentId) : null);
+    this.hooks.onAiChange(p && s ? this.sessionTitle(p, s.agentId) : null, s?.state ?? 'idle');
     if (p && !s) this.hooks.renderAiPlaceholder(p);
   }
 
   setMode(mode: SidebarMode) {
     this.mode = mode;
-    if (mode === 'agents' && this.active) void this.refreshSessions(this.active);
+    if (mode === 'agents' && this.active) void this.refreshWorktrees(this.active);
     if (mode === 'commit' && this.active) this.scheduleGit(this.active, 0);
     const p = this.active;
     if (p && mode !== 'commit') (mode === 'files' ? p.filesHeader : p.agentsHeader).scrollIntoView({ block: 'nearest' });
   }
 
   async refreshAllSessions() {
-    await Promise.all(this.projects.filter((p) => !p.collapsed).map((p) => this.refreshSessions(p)));
+    await Promise.all(this.projects.filter((p) => !p.collapsed).map((p) => this.refreshWorktrees(p)));
   }
 
   async refreshSessions(p: Project) {
     try {
-      p.sessions = await listClaudeSessions(p.root);
+      const lists = await Promise.all([
+        listClaudeSessions(p.root),
+        ...p.worktrees.map(async (w) => (await listClaudeSessions(w.path)).map((x) => ({ ...x, cwd: w.path }))),
+      ]);
+      p.sessions = lists.length > 1 ? lists.flat().sort((a, b) => b.updated - a.updated) : lists[0];
     } catch (e) {
       p.sessions = [];
       toast(String(e), 'error');
@@ -989,9 +1228,14 @@ export class Workspace {
     newRow.append(el('span', 'agent-title', 'Phiên Claude mới'));
     newRow.onclick = () => void this.newAgentSession(p);
     rows.push(newRow);
+    const byPath = new Map(p.worktrees.map((w) => [pathKey(w.path), w]));
 
     const mark = (row: HTMLElement, id: string) => {
-      if (running.has(id)) row.classList.add('running');
+      const live = this.ai.byAgent(p.key, id);
+      if (live) {
+        row.classList.add('running');
+        row.dataset.state = live.state;
+      }
       if (id === current) row.classList.add('current');
     };
 
@@ -1023,7 +1267,15 @@ export class Workspace {
       const row = el('div', 'agent-row');
       mark(row, s.id);
       row.title = `${s.title}\n\n${s.firstPrompt}\n\n${s.id}${s.gitBranch ? `\nNhánh: ${s.gitBranch}` : ''}`;
-      row.append(el('span', 'agent-dot'), el('span', 'agent-title', s.title), el('span', 'agent-time', timeAgo(s.updated)));
+      const state = this.ai.byAgent(p.key, s.id)?.state ?? 'idle';
+      const wt = s.cwd ? byPath.get(pathKey(s.cwd)) : undefined;
+      row.append(el('span', 'agent-dot'), el('span', 'agent-title', s.title));
+      if (wt) {
+        const b = el('span', 'agent-wt', wt.branch ?? basename(wt.path));
+        b.title = `Worktree: ${wt.path}`;
+        row.append(b);
+      }
+      row.append(el('span', 'agent-time', STATE_TEXT[state] || timeAgo(s.updated)));
       row.onclick = () => void this.openSession(p, s);
       row.addEventListener('contextmenu', (e) => {
         e.preventDefault();
@@ -1031,6 +1283,7 @@ export class Workspace {
           { label: running.has(s.id) ? 'Hiển thị phiên' : 'Tiếp tục phiên', action: () => void this.openSession(p, s) },
           { label: 'Sao chép session ID', action: () => void navigator.clipboard.writeText(s.id) },
           { label: 'Sao chép lệnh resume', action: () => void navigator.clipboard.writeText(`claude --resume ${s.id}`) },
+          ...(wt ? this.worktreeMenu(p, wt).map((m, i) => ({ ...m, separator: i === 0 || m.separator })) : []),
         ]);
       });
       rows.push(row);
@@ -1046,6 +1299,22 @@ export class Workspace {
         this.renderAgents(p);
       };
       rows.push(more);
+    }
+    if (p.worktrees.length) {
+      rows.push(el('div', 'agent-section', 'Worktree'));
+      for (const w of p.worktrees) {
+        const row = el('div', 'agent-row agent-worktree');
+        row.innerHTML = '<i class="codicon codicon-git-branch"></i>';
+        row.append(el('span', 'agent-title', w.branch ?? basename(w.path)));
+        row.title = `${w.path}\nBấm: chọn thao tác`;
+        const menu = (e: MouseEvent) => {
+          e.preventDefault();
+          showMenu(e.clientX, e.clientY, this.worktreeMenu(p, w));
+        };
+        row.onclick = menu;
+        row.oncontextmenu = menu;
+        rows.push(row);
+      }
     }
     body.replaceChildren(...rows);
   }

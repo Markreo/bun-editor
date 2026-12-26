@@ -27,6 +27,8 @@ export interface DiffRequest {
   rightLabel?: string;
   /** Mở file trong editor (F4) */
   onOpenFile?: () => void;
+  /** Gửi các dòng này của bản hiện tại cho Claude (Alt+K) */
+  onSend?: (from: number, to: number) => void;
 }
 
 type Kind = 'inserted' | 'deleted' | 'modified';
@@ -78,6 +80,25 @@ function toChunks(changes: monaco.editor.ILineChange[]): Chunk[] {
       chars: c.charChanges,
     };
   });
+}
+
+/** Phép sửa thay `len` dòng từ dòng `start` bằng `lines` (len = 0: chèn trước dòng start; lines rỗng: xoá hẳn dòng). */
+export function lineEdit(model: monaco.editor.ITextModel, start: number, len: number, lines: string[]) {
+  const eol = model.getEOL();
+  const n = model.getLineCount();
+  if (len > 0) {
+    const end = start + len - 1;
+    if (lines.length) return { range: new monaco.Range(start, 1, end, model.getLineMaxColumn(end)), text: lines.join(eol) };
+    if (end < n) return { range: new monaco.Range(start, 1, end + 1, 1), text: '' };
+    if (start > 1)
+      return { range: new monaco.Range(start - 1, model.getLineMaxColumn(start - 1), end, model.getLineMaxColumn(end)), text: '' };
+    return { range: model.getFullModelRange(), text: '' };
+  }
+  const k = Math.min(start - 1, n);
+  if (!lines.length) return { range: new monaco.Range(Math.max(k, 1), 1, Math.max(k, 1), 1), text: '' };
+  if (k <= 0) return { range: new monaco.Range(1, 1, 1, 1), text: lines.join(eol) + eol };
+  const col = model.getLineMaxColumn(k);
+  return { range: new monaco.Range(k, col, k, col), text: eol + lines.join(eol) };
 }
 
 export function openDiff(req: DiffRequest) {
@@ -349,38 +370,7 @@ export function openDiff(req: DiffRequest) {
   // ---------- Hoàn tác một đoạn ----------
   const revertChunk = (c: Chunk) => {
     const src = c.oLen ? original.getLinesContent().slice(c.oStart - 1, c.oStart - 1 + c.oLen) : [];
-    const eol = modified.getEOL();
-    const n = modified.getLineCount();
-    let range: monaco.Range;
-    let text: string;
-    if (c.mLen > 0) {
-      const a = c.mStart;
-      const b = c.mStart + c.mLen - 1;
-      if (src.length) {
-        range = new monaco.Range(a, 1, b, modified.getLineMaxColumn(b));
-        text = src.join(eol);
-      } else if (b < n) {
-        range = new monaco.Range(a, 1, b + 1, 1);
-        text = '';
-      } else if (a > 1) {
-        range = new monaco.Range(a - 1, modified.getLineMaxColumn(a - 1), b, modified.getLineMaxColumn(b));
-        text = '';
-      } else {
-        range = modified.getFullModelRange();
-        text = '';
-      }
-    } else {
-      // Đoạn bị xoá: chèn lại trước dòng mStart
-      const k = Math.min(c.mStart - 1, n);
-      if (k <= 0) {
-        range = new monaco.Range(1, 1, 1, 1);
-        text = src.join(eol) + eol;
-      } else {
-        const col = modified.getLineMaxColumn(k);
-        range = new monaco.Range(k, col, k, col);
-        text = eol + src.join(eol);
-      }
-    }
+    const { range, text } = lineEdit(modified, c.mStart, c.mLen, src);
     right.pushUndoStop();
     right.executeEdits('ge-diff-revert', [{ range, text, forceMoveMarkers: true }]);
     right.pushUndoStop();
@@ -522,6 +512,20 @@ export function openDiff(req: DiffRequest) {
         req.onOpenFile!();
       }, 'Mở file'),
     );
+  const send = () => {
+    // Vùng đang chọn, không có thì cả đoạn khác biệt ở con trỏ
+    const ed = unified ? engine.getModifiedEditor() : right;
+    const sel = ed.getSelection();
+    let from = sel?.startLineNumber ?? 1;
+    let to = sel?.endLineNumber ?? 1;
+    if (!sel || sel.isEmpty()) {
+      const c = chunks.find((x) => from >= x.mStart && from < x.mStart + Math.max(1, x.mLen));
+      if (c?.mLen) [from, to] = [c.mStart, c.mStart + c.mLen - 1];
+    } else if (sel.endColumn === 1 && to > from) to--;
+    close();
+    req.onSend!(from, to);
+  };
+  if (req.onSend) tools.append(btn('send', 'Gửi đoạn này cho Claude (Alt+K)', send, 'Gửi Claude'));
   const closeBtn = btn('close', 'Đóng (Esc)', () => close());
   closeBtn.classList.add('diff-close');
   head.append(closeBtn);
@@ -558,6 +562,10 @@ export function openDiff(req: DiffRequest) {
       e.preventDefault();
       e.stopPropagation();
       nav(e.shiftKey ? -1 : 1);
+    } else if (e.altKey && !e.ctrlKey && !e.shiftKey && e.code === 'KeyK' && req.onSend) {
+      e.preventDefault();
+      e.stopPropagation();
+      send();
     } else if (e.key === 'F4' && req.onOpenFile) {
       e.preventDefault();
       e.stopPropagation();

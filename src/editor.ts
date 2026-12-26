@@ -3,6 +3,7 @@
 import { readFile, writeFile } from './api';
 import { languageFor, monaco } from './monaco';
 import { basename, pathKey } from './path';
+import { isImage } from './preview';
 import { choose, el, toast } from './ui';
 
 interface Tab {
@@ -14,6 +15,8 @@ interface Tab {
   savedVersion: number;
   bom: boolean;
   tabEl: HTMLElement;
+  /** Tab ảnh: không có nội dung chữ, khung xem trước lo hiển thị */
+  image: boolean;
   /** Nội dung trên đĩa lần cuối ta biết (để nhận ra thay đổi thật từ bên ngoài) */
   diskContent: string;
   /** Đang hỏi người dùng về xung đột với bản trên đĩa */
@@ -37,6 +40,8 @@ export interface EditorEvents {
   onStatus(text: string): void;
   /** Danh sách tab / trạng thái chưa lưu của một nhóm thay đổi */
   onTabsChange(groupKey: string): void;
+  /** Tab đang hiển thị đổi (null = không còn tab) */
+  onShow(path: string | null, model: monaco.editor.ITextModel | null): void;
   /** Chuột phải vào tab */
   onTabMenu(path: string, x: number, y: number): void;
 }
@@ -129,6 +134,7 @@ export class EditorManager {
       this.editor.setModel(null);
       this.host.style.display = 'none';
       this.updateStatus();
+      this.events.onShow(null, null);
       this.events.onActiveChange(null);
     }
   }
@@ -160,7 +166,7 @@ export class EditorManager {
   }
 
   isDirty(tab: Tab) {
-    return tab.model.getAlternativeVersionId() !== tab.savedVersion;
+    return !tab.image && tab.model.getAlternativeVersionId() !== tab.savedVersion;
   }
 
   /** Số file chưa lưu: của một nhóm, hoặc của tất cả nếu không truyền key. */
@@ -195,7 +201,7 @@ export class EditorManager {
     if (!tab) {
       let file;
       try {
-        file = await readFile(path);
+        file = isImage(path) ? { content: '', bom: false } : await readFile(path);
       } catch (e) {
         if (!opts.quiet) toast(String(e), 'error');
         return;
@@ -239,13 +245,14 @@ export class EditorManager {
     const key = pathKey(path);
     for (const g of this.groups.values()) {
       const t = g.tabs.find((x) => x.key === key);
-      if (t) return t.model;
+      if (t) return t.image ? null : t.model;
     }
     return null;
   }
 
   private createTab(path: string, content: string, bom: boolean): Tab {
-    const model = this.createModel(path, content);
+    const image = isImage(path);
+    const model = image ? monaco.editor.createModel('', 'plaintext') : this.createModel(path, content);
     const tabEl = el('div', 'tab');
     tabEl.title = path;
     tabEl.append(el('span', 'tab-name', basename(path)));
@@ -261,6 +268,7 @@ export class EditorManager {
       savedVersion: model.getAlternativeVersionId(),
       bom,
       tabEl,
+      image,
       diskContent: content,
     };
     this.watchModel(tab);
@@ -328,6 +336,8 @@ export class EditorManager {
       this.editor.setModel(tab.model);
       if (tab.viewState) this.editor.restoreViewState(tab.viewState);
     }
+    this.editor.updateOptions({ readOnly: tab.image });
+    this.events.onShow(tab.path, tab.image ? null : tab.model);
     for (const t of this.g.tabs) this.renderTab(t);
     tab.tabEl.scrollIntoView({ block: 'nearest', inline: 'nearest' });
     if (focus) this.editor.focus();
@@ -414,6 +424,7 @@ export class EditorManager {
   /** `auto`: tự động lưu — không format (tránh làm xê dịch chữ khi đang gõ). */
   async save(tab: Tab | null = this.g.active, auto = false): Promise<boolean> {
     if (!tab) return false;
+    if (tab.image) return true;
     window.clearTimeout(this.autoTimers.get(tab));
     this.autoTimers.delete(tab);
     try {
@@ -521,6 +532,7 @@ export class EditorManager {
         this.editor.setModel(null);
         this.host.style.display = 'none';
         this.updateStatus();
+        this.events.onShow(null, null);
         this.events.onActiveChange(null);
       }
     }
@@ -554,7 +566,7 @@ export class EditorManager {
   }
 
   private async reloadTab(tab: Tab) {
-    if (tab.conflictOpen) return;
+    if (tab.conflictOpen || tab.image) return;
     let file;
     try {
       file = await readFile(tab.path);
@@ -620,7 +632,8 @@ export class EditorManager {
         const shown = this.editor.getModel() === tab.model;
         const view = shown ? this.editor.saveViewState() : tab.viewState;
         const old = tab.model;
-        tab.model = this.createModel(newPath, old.getValue());
+        tab.image = isImage(newPath);
+        tab.model = tab.image ? monaco.editor.createModel('', 'plaintext') : this.createModel(newPath, old.getValue());
         this.watchModel(tab);
         // Giữ trạng thái "chưa lưu" (lịch sử undo không chuyển sang model mới)
         tab.savedVersion = dirty ? -1 : tab.model.getAlternativeVersionId();
@@ -631,6 +644,7 @@ export class EditorManager {
         if (shown) {
           this.editor.setModel(tab.model);
           if (view) this.editor.restoreViewState(view);
+          this.events.onShow(newPath, tab.image ? null : tab.model);
         } else tab.viewState = view;
         old.dispose();
         this.renderTab(tab);
@@ -672,7 +686,7 @@ export class EditorManager {
   private updateStatus() {
     const tab = this.g.active;
     const pos = this.editor.getPosition();
-    if (!tab || !pos) {
+    if (!tab || !pos || tab.image) {
       this.events.onStatus('');
       return;
     }

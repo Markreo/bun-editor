@@ -56,6 +56,16 @@ const CONFIG: Record<string, unknown> = { 'js/ts': TS_PREFS, typescript: TS_PREF
 const fsPathOf = (u: monaco.Uri) => u.fsPath.replace(/^([a-z]):/, (_, d: string) => d.toUpperCase() + ':');
 const RESTART_LIMIT = 3;
 
+export interface LspSymbol {
+  name: string;
+  /** SymbolKind của LSP */
+  kind: number;
+  container: string;
+  path: string;
+  line: number;
+  column: number;
+}
+
 export interface LspHooks {
   /** Mở file trong editor (go to definition sang file khác) */
   openFile(path: string, at?: Target): void;
@@ -203,6 +213,42 @@ class LspRouter {
     if (this.failed) return { status: 'error', detail: 'Không chạy được TypeScript language server' };
     if (!s) return { status: 'off', detail: 'Chưa mở file TS/JS nào' };
     return { status: s.status, detail: s.error || s.exe };
+  }
+
+  /** Tìm symbol trong cả project. `anyFile`: một file TS/JS bất kỳ, để server nạp project khi chưa mở file nào. */
+  async symbols(key: string, query: string, anyFile: () => Promise<string | null>): Promise<LspSymbol[]> {
+    let s = this.servers.get(key);
+    if (!s?.openDocs.size) {
+      const path = await anyFile();
+      if (!path) return [];
+      await this.ensureShadows([monaco.Uri.file(path).toString()]);
+      // Client mở tài liệu (didOpen) sau khi khởi tạo xong
+      for (let i = 0; i < 100 && !this.failed && !this.servers.get(key)?.openDocs.size; i++) await new Promise((r) => setTimeout(r, 100));
+      s = this.servers.get(key);
+    }
+    if (!s || !s.openDocs.size || s.status === 'error') throw new Error('TypeScript language server chưa sẵn sàng');
+    const server = s;
+    const m = await new Promise<Msg>((resolve) => {
+      const id = `ge-sym-${this.nextId++}`;
+      const timer = window.setTimeout(() => {
+        server.own.delete(id);
+        resolve({ error: { message: 'Tìm symbol quá lâu' } });
+      }, 15_000);
+      server.own.set(id, (r) => {
+        window.clearTimeout(timer);
+        resolve(r);
+      });
+      this.post(server, { jsonrpc: '2.0', id, method: 'workspace/symbol', params: { query } });
+    });
+    if (m.error) throw new Error(m.error.message);
+    return (m.result ?? []).map((x: any) => ({
+      name: x.name,
+      kind: x.kind,
+      container: x.containerName ?? '',
+      path: fsPathOf(monaco.Uri.parse(x.location.uri)),
+      line: x.location.range.start.line + 1,
+      column: x.location.range.start.character + 1,
+    }));
   }
 
   /** Khởi động lại server của project (khi người dùng yêu cầu). */

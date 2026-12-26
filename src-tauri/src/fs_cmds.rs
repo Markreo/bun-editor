@@ -100,6 +100,37 @@ pub async fn read_file(path: String) -> Result<FileContent, String> {
     .map_err(|e| e.to_string())?
 }
 
+/// Nội dung nhị phân (xem ảnh): frontend nhận ArrayBuffer.
+#[tauri::command]
+pub async fn read_binary(path: String) -> Result<tauri::ipc::Response, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let meta = std::fs::metadata(&path).map_err(|e| format!("Không đọc được file: {e}"))?;
+        if meta.len() > MAX_FILE_SIZE {
+            return Err(format!("File quá lớn ({} MB)", meta.len() / 1024 / 1024));
+        }
+        std::fs::read(&path).map(tauri::ipc::Response::new).map_err(|e| format!("Không đọc được file: {e}"))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// Mở liên kết http(s) bằng trình duyệt mặc định.
+#[tauri::command]
+pub fn open_url(url: String) -> Result<(), String> {
+    let lower = url.to_lowercase();
+    if !(lower.starts_with("http://") || lower.starts_with("https://")) || url.chars().any(|c| c.is_control() || c == '"') {
+        return Err("Chỉ mở được liên kết http / https".into());
+    }
+    let mut cmd = if cfg!(windows) {
+        let mut c = std::process::Command::new("rundll32.exe");
+        c.arg("url.dll,FileProtocolHandler");
+        c
+    } else {
+        std::process::Command::new("xdg-open")
+    };
+    cmd.arg(url).spawn().map(|_| ()).map_err(|e| format!("Không mở được trình duyệt: {e}"))
+}
+
 /// Tạo file rỗng (lỗi nếu đã tồn tại).
 #[tauri::command]
 pub fn create_file(path: String) -> Result<(), String> {

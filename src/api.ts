@@ -60,7 +60,10 @@ export interface GitInfo {
   ahead: number;
   behind: number;
   files: GitFile[];
+  /** Thao tác Git đang dở (chờ giải quyết xung đột / tiếp tục) */
+  op: GitOp | null;
 }
+export type GitOp = 'merge' | 'rebase' | 'cherry-pick' | 'revert';
 /** M sửa, A thêm, U chưa theo dõi, D xoá, R đổi tên, C xung đột */
 export type GitStatus = 'M' | 'A' | 'U' | 'D' | 'R' | 'C';
 export const gitInfo = (root: string) => invoke<GitInfo | null>('git_info', { root });
@@ -75,6 +78,8 @@ export const unwatchAll = () => invoke<void>('unwatch_all');
 
 export interface SessionInfo {
   id: string;
+  /** Thư mục của phiên nếu nằm ở worktree khác của project (frontend gán) */
+  cwd?: string;
   title: string;
   firstPrompt: string;
   updated: number;
@@ -90,10 +95,12 @@ export function ptySpawn(
   rows: number,
   onEvent: (e: PtyEvent) => void,
   shell?: string,
+  /** Chạy thẳng lệnh này (chương trình + tham số) thay vì mở shell */
+  command?: string[],
 ) {
   const ch = new Channel<PtyEvent>();
   ch.onmessage = onEvent;
-  return invoke<number>('pty_spawn', { cwd, shell: shell ?? null, cols, rows, onEvent: ch });
+  return invoke<number>('pty_spawn', { cwd, shell: shell ?? null, command: command ?? null, cols, rows, onEvent: ch });
 }
 
 export const ptyWrite = (id: number, data: string) => invoke<void>('pty_write', { id, data });
@@ -253,3 +260,141 @@ export const gitCommitDetail = (root: string, hash: string) => invoke<CommitDeta
 /** Nội dung file ở một commit (path tương đối với gốc repo) */
 export const gitFileAt = (root: string, rev: string, path: string) =>
   invoke<string | null>('git_file_at', { root, rev, path });
+
+// ---------- Git: rollback, xung đột, stash, commit cũ ----------
+
+export const gitRollback = (root: string, files: GitFile[]) => invoke<string>('git_rollback', { root, files });
+/** Tiếp tục / huỷ / bỏ qua commit của merge, rebase, cherry-pick, revert đang dở */
+export const gitOpAction = (root: string, action: 'continue' | 'abort' | 'skip') =>
+  invoke<string>('git_op_action', { root, action });
+
+export interface ConflictVersions {
+  /** null: file không có ở phía đó */
+  base: string | null;
+  ours: string | null;
+  theirs: string | null;
+  oursLabel: string;
+  theirsLabel: string;
+}
+export const gitConflictVersions = (root: string, path: string) =>
+  invoke<ConflictVersions>('git_conflict_versions', { root, path });
+/** Lấy hẳn một bên, hoặc "mark": đã giải quyết theo nội dung trên đĩa */
+export const gitResolve = (root: string, path: string, how: 'ours' | 'theirs' | 'mark') =>
+  invoke<void>('git_resolve', { root, path, how });
+
+export const gitLastMessage = (root: string) => invoke<string>('git_last_message', { root });
+export const gitApplyCommit = (root: string, hash: string, action: 'cherry-pick' | 'revert') =>
+  invoke<string>('git_apply_commit', { root, hash, action });
+export type ResetMode = 'soft' | 'mixed' | 'hard';
+export const gitReset = (root: string, hash: string, mode: ResetMode) => invoke<string>('git_reset', { root, hash, mode });
+
+export interface StashEntry {
+  name: string;
+  hash: string;
+  message: string;
+  /** Unix giây */
+  time: number;
+  files: [string, string][];
+}
+export const gitStashList = (root: string) => invoke<StashEntry[]>('git_stash_list', { root });
+export const gitStashPush = (root: string, message: string, untracked: boolean) =>
+  invoke<string>('git_stash_push', { root, message, untracked });
+export const gitStashAction = (root: string, hash: string, action: 'apply' | 'pop' | 'drop') =>
+  invoke<string>('git_stash_action', { root, hash, action });
+
+export interface FileCommit {
+  hash: string;
+  author: string;
+  time: number;
+  subject: string;
+  status: string;
+  path: string;
+  oldPath: string;
+}
+export const gitFileLog = (path: string) => invoke<FileCommit[]>('git_file_log', { path });
+
+export interface Blame {
+  commits: { hash: string; author: string; time: number; subject: string }[];
+  /** Chỉ số commit của từng dòng, -1 = chưa commit */
+  lines: number[];
+}
+export const gitBlame = (path: string) => invoke<Blame>('git_blame', { path });
+
+export interface Worktree {
+  path: string;
+  branch: string | null;
+  main: boolean;
+}
+export const gitWorktrees = (root: string) => invoke<Worktree[]>('git_worktrees', { root });
+export const gitWorktreeAdd = (root: string, branch: string, base: string, copyEnv: boolean) =>
+  invoke<string>('git_worktree_add', { root, branch, base, copyEnv });
+export const gitWorktreeRemove = (root: string, path: string, force: boolean) =>
+  invoke<string>('git_worktree_remove', { root, path, force });
+
+// ---------- Local History / lượt AI ----------
+
+export interface HistoryVersion {
+  /** ms */
+  time: number;
+  /** null: file không tồn tại ở thời điểm này */
+  blob: string | null;
+  kind: 'open' | 'edit' | 'prompt' | 'stop' | 'manual';
+  label: string;
+}
+export interface Turn {
+  time: number;
+  /** null: lượt đang chạy */
+  end: number | null;
+  session: string;
+  prompt: string;
+  from: string;
+  to: string;
+  files: { status: string; path: string }[];
+}
+export const historySnapshot = (root: string, kind: 'open' | 'edit', days: number) =>
+  invoke<void>('history_snapshot', { root, kind, days });
+export const historyFile = (root: string, path: string) => invoke<HistoryVersion[]>('history_file', { root, path });
+/** spec: hash của bản lưu, hoặc "<tree>:<đường dẫn>" */
+export const historyContent = (root: string, spec: string) => invoke<string | null>('history_content', { root, spec });
+export const historyTurns = (root: string) => invoke<{ top: string; turns: Turn[] }>('history_turns', { root });
+export const historyRestore = (root: string, tree: string, paths: string[]) =>
+  invoke<void>('history_restore', { root, tree, paths });
+export const historyDeleted = (root: string) =>
+  invoke<{ path: string; time: number; tree: string }[]>('history_deleted', { root });
+
+// ---------- Claude Code ----------
+
+export interface ClaudeHookEvent {
+  agentId: string;
+  sessionId: string;
+  event: string;
+  detail: string;
+}
+/** Tạo file settings có hook cho phiên sắp mở; trả về đường dẫn để truyền cho `claude --settings` */
+export const claudeHooksPrepare = (agentId: string, root: string, snapshots: boolean) =>
+  invoke<string>('claude_hooks_prepare', { agentId, token: crypto.randomUUID(), root, snapshots });
+
+export interface SessionMatches {
+  root: string;
+  session: SessionInfo;
+  count: number;
+  hits: { role: string; text: string; start: number; end: number }[];
+}
+export const searchClaudeSessions = (roots: string[], query: string) =>
+  invoke<SessionMatches[]>('search_claude_sessions', { roots, query });
+
+// ---------- Khác ----------
+
+export const readBinary = (path: string) => invoke<ArrayBuffer>('read_binary', { path });
+export const openUrl = (url: string) => invoke<void>('open_url', { url });
+export const notify = (title: string, body: string) => invoke<void>('notify', { title, body });
+
+export type NodeEvent = { type: 'message'; data: string } | { type: 'exit' };
+export function nodeStart(root: string, onEvent: (e: NodeEvent) => void) {
+  const ch = new Channel<NodeEvent>();
+  ch.onmessage = onEvent;
+  return invoke<number>('node_start', { root, onEvent: ch });
+}
+export const nodeSend = (id: number, data: string) => invoke<void>('node_send', { id, data });
+export const nodeStop = (id: number) => invoke<void>('node_stop', { id });
+export const nodeStopAll = () => invoke<void>('node_stop_all');

@@ -1,24 +1,31 @@
 import './styles.css';
-import { getCurrentWindow } from '@tauri-apps/api/window';
+import { getCurrentWindow, UserAttentionType } from '@tauri-apps/api/window';
 import { open as openDialog } from '@tauri-apps/plugin-dialog';
-import { ptyKillAll, unwatchAll } from './api';
+import { historySnapshot, nodeStopAll, notify, ptyKillAll, unwatchAll } from './api';
+import { BlameView } from './blame';
 import { CommitPanel, STATUS_LABEL } from './commit';
 import { CloseScope, EditorManager } from './editor';
+import { HistoryHooks, openDeletedFiles, openGitFileHistory, openLocalHistory, openTurns } from './filehistory';
 import { openFindInFiles } from './findinfiles';
 import { GitGutter } from './gitgutter';
 import { GitLogPanel } from './gitlog';
 import { GitFile, gitHeadContent, readFile } from './api';
-import { openDiff } from './diffview';
+import { isDiffOpen, openDiff } from './diffview';
+import { JsTools } from './jstools';
 import { installWebStormKeymap } from './keymap';
 import { lsp } from './lsp';
 import { editorTheme, monaco } from './monaco';
+import { PreviewPane } from './preview';
 import { quickPick } from './quickopen';
+import { ScriptRunner } from './scripts';
+import { searchSessions } from './sessionsearch';
+import { goToSymbol } from './symbols';
 import { invoke } from '@tauri-apps/api/core';
 import { basename, dirname, pathKey, relative } from './path';
 import { settings } from './settings';
 import { TerminalPanel } from './terminal';
 import { choose, el, MenuItem, showMenu, toast } from './ui';
-import { Project, recentProjects, SidebarMode, timeAgo, Workspace } from './workspace';
+import { ClaudeRef, Project, recentProjects, SidebarMode, STATE_TEXT, timeAgo, Workspace } from './workspace';
 
 const $ = <T extends HTMLElement = HTMLElement>(id: string) => document.getElementById(id) as T;
 
@@ -41,7 +48,21 @@ const editor = new EditorManager($('editor'), $('tabbar'), {
     if (workspace) updateProblems();
   },
   onTabMenu: showTabMenu,
+  onShow(path, model) {
+    preview.show(path, model);
+    tools.schedule(model, 200);
+  },
 });
+
+/** Xem trước Markdown / SVG, xem ảnh */
+const preview = new PreviewPane($('editor-host'), (path) => void workspace.openPath(path));
+
+/** ESLint / Prettier của project */
+const tools = new JsTools(
+  (path) => workspace.projectOf(path)?.root ?? null,
+  (path) => editor.modelFor(path),
+  (message) => toast(message, 'error'),
+);
 
 /** Terminal thường ở panel dưới */
 const shells = new TerminalPanel($('term-tabs'), $('term-body'), {
@@ -50,6 +71,7 @@ const shells = new TerminalPanel($('term-tabs'), $('term-body'), {
   },
   onChange() {
     workspace?.save();
+    scripts?.render();
   },
   onOpenLink: openTerminalLink,
 });
@@ -89,14 +111,37 @@ const workspace: Workspace = new Workspace(editor, shells, ai, $('files-view'), 
     updateProblems();
     $('ai-project').textContent = p ? p.name : '';
     renderTitleProject(p);
+    scripts.show(p);
     void getCurrentWindow().setTitle(p ? `${p.name} — Bún Editor` : 'Bún Editor');
   },
   setTerminalVisible,
-  onAgentsRunningChange(total) {
+  onAgentsRunningChange(total, waiting) {
     const b = $('agent-badge');
+    b.classList.toggle('waiting', waiting > 0);
+    b.title = waiting ? `${waiting} phiên chờ bạn trả lời` : '';
     b.textContent = total ? String(total) : '';
     b.style.display = total ? '' : 'none';
   },
+  onAgentAttention(p, title, s) {
+    if (document.hasFocus() || !settings.current['claude.notifications']) return;
+    // Yêu cầu quyền có thể được tự duyệt ngay: chờ một chút rồi mới báo
+    const state = s.state;
+    window.setTimeout(() => {
+      if (s.state !== state || s.exited || document.hasFocus()) return;
+      const head = { waiting: 'Claude cần bạn trả lời', done: 'Claude đã xong', error: 'Claude dừng vì lỗi' }[state as 'waiting'];
+      notify(`${head} — ${p.name}`, title).catch(() => {});
+      void getCurrentWindow().requestUserAttention(UserAttentionType.Informational).catch(() => {});
+    }, 1500);
+  },
+  onFiles(p, paths) {
+    scheduleHistory(p);
+    tools.onFiles(p.root, paths);
+    preview.onFiles(paths);
+  },
+  onClosed(p) {
+    tools.closeProject(p.root);
+  },
+  pathMenu,
   renderAiPlaceholder,
   showView: (v) => showView(v),
   onGitInfo(p) {
@@ -105,6 +150,10 @@ const workspace: Workspace = new Workspace(editor, shells, ai, $('files-view'), 
       gitLog.show(p, p.git);
       updateCommitBadge();
       updateTitleTrack();
+      if (p.git?.head !== blameHead) {
+        blameHead = p.git?.head;
+        blame.refresh();
+      }
     }
     gutter.refresh();
   },
@@ -120,7 +169,10 @@ const workspace: Workspace = new Workspace(editor, shells, ai, $('files-view'), 
     if (workspace.active !== p) await workspace.activate(p, false);
     commitPanel.branchMenu(x, y);
   },
-  onAiChange(title) {
+  onAiChange(title, state) {
+    const st = $('ai-state');
+    st.textContent = STATE_TEXT[state];
+    st.dataset.state = state;
     $('ai-title-text').textContent = title ?? 'Claude Code';
     $('btn-ai-stop').style.display = title ? '' : 'none';
   },
@@ -231,10 +283,111 @@ function saveLayout() {
   localStorage.setItem(LAYOUT_KEY, JSON.stringify(layout));
 }
 
+// ---------- Script trong package.json ----------
+
+const scripts = new ScriptRunner(
+  $('tb-run'),
+  shells,
+  async () => (workspace.active ? workspace.fileList(workspace.active) : []),
+  () => setTerminalVisible(true),
+);
+
+// ---------- Local History, lượt AI, gửi cho Claude ----------
+
+const historyTimers = new Map<string, { timer: number; since: number }>();
+const historyOpened = new Set<string>();
+
+/** Chụp Local History sau khi file ngừng đổi 3 giây (đổi liên tục thì tối đa 20 giây một lần). */
+function scheduleHistory(p: Project, delay = 3000) {
+  if (!settings.current['history.enabled']) return;
+  const old = historyTimers.get(p.key);
+  const since = old?.since ?? Date.now();
+  window.clearTimeout(old?.timer);
+  const timer = window.setTimeout(() => {
+    historyTimers.delete(p.key);
+    const first = !historyOpened.has(p.key);
+    historyOpened.add(p.key);
+    // Chụp nền: lỗi (không có git, thư mục đã bị xoá…) thì bỏ qua, mở Local History sẽ báo
+    historySnapshot(p.root, first ? 'open' : 'edit', settings.current['history.days']).catch(() => {});
+  }, Math.max(0, Math.min(delay, since + 20_000 - Date.now())));
+  historyTimers.set(p.key, { timer, since });
+}
+
+const historyHooks: HistoryHooks = {
+  saveAll: () => editor.saveAllAuto(),
+  async editable(path) {
+    await editor.open(path, { background: true, focus: false, quiet: true });
+    return editor.modelFor(path);
+  },
+  sessionTitle: (id) => (workspace.active ? workspace.sessionTitle(workspace.active, id) : ''),
+};
+
+function showTurns() {
+  const p = workspace.active;
+  if (p) void openTurns(workspace.sessionRoot(p), p.name, historyHooks);
+}
+
+function pathMenu(path: string, isDir: boolean): MenuItem[] {
+  const p = workspace.projectOf(path);
+  if (!p) return [];
+  const isRoot = pathKey(path) === p.key;
+  const items: MenuItem[] = [];
+  if (!isRoot) items.push({ label: 'Gửi cho Claude', hint: 'Alt+K', action: () => void workspace.sendToClaude([{ path }]) });
+  if (!isDir) {
+    if (p.git) items.push({ label: 'Lịch sử Git của file', action: () => openGitFileHistory(p.root, path, historyHooks) });
+    items.push({ label: 'Local History', action: () => void openLocalHistory(p.root, path, historyHooks) });
+  } else if (isRoot) items.push({ label: 'Khôi phục file đã xoá…', action: () => void openDeletedFiles(p.root, p.name) });
+  return items;
+}
+
+/** Vùng đang chọn trong editor (không chọn: cả file). */
+function editorRef(): ClaudeRef | null {
+  const path = editor.activePath;
+  if (!path) return null;
+  const sel = editor.editor.getSelection();
+  if (!sel || sel.isEmpty() || !editor.modelFor(path)) return { path };
+  const to = sel.endColumn === 1 && sel.endLineNumber > sel.startLineNumber ? sel.endLineNumber - 1 : sel.endLineNumber;
+  return { path, from: sel.startLineNumber, to };
+}
+
+/** Alt+K: gửi thứ đang chọn (code, file trên cây, file trong tab Commit) cho phiên Claude. */
+function sendSelection() {
+  const tree = workspace.active?.tree.selected;
+  let refs: ClaudeRef[] = [];
+  if (commitPanel.hasListFocus()) refs = commitPanel.selectedPaths().map((path) => ({ path }));
+  else if ($('files-view').contains(document.activeElement) && tree) refs = [{ path: tree.path }];
+  else if (view === 'editor') refs = [editorRef()].filter((r) => r !== null);
+  if (refs.length) void workspace.sendToClaude(refs);
+  else toast('Chọn code trong editor, file trên cây hoặc trong tab Commit để gửi cho Claude');
+}
+
+$('btn-ai-turns').onclick = showTurns;
+$('btn-search-sessions').onclick = findSessions;
+$('btn-worktree').onclick = () => workspace.newWorktreeSession();
+$('btn-stash').onclick = () => commitPanel.stash();
+
+function findSessions() {
+  const roots = workspace.projects.flatMap((p) => [p.root, ...p.worktrees.map((w) => w.path)]);
+  if (!roots.length) return;
+  searchSessions([...new Map(roots.map((r) => [pathKey(r), r])).values()], (root, s) => {
+    const k = pathKey(root);
+    const p = workspace.find(root) ?? workspace.projects.find((x) => x.worktrees.some((w) => pathKey(w.path) === k));
+    if (p) void workspace.openSession(p, p.key === k ? s : { ...s, cwd: root });
+  });
+}
+
+function findSymbol() {
+  const p = workspace.active;
+  if (p) goToSymbol(p, () => workspace.fileList(p), (s) => void workspace.openPath(s.path, { lineNumber: s.line, column: s.column }));
+}
+
 // ---------- Tab Git: Git Log ở panel dưới ----------
 
 const gitLog = new GitLogPanel($('git-panel'), {
   openFile: (path) => void workspace.openPath(path),
+  applyCommit: (hash, subject, action) => void commitPanel.applyCommit(hash, subject, action),
+  resetTo: (hash, subject) => commitPanel.resetTo(hash, subject),
+  newBranch: (from) => commitPanel.newBranch(from),
   toggleMax: () => {
     layout.terminalMax = !layout.terminalMax;
     applyLayout();
@@ -506,7 +659,7 @@ function showProblems() {
   if (!p) return;
   quickPick<monaco.editor.IMarker>({
     title: `Problems — ${p.name} (các file đang mở)`,
-    placeholder: 'Lọc theo nội dung hoặc tên file',
+    placeholder: 'Lọc theo nội dung hoặc tên file · Alt+K: gửi lỗi cho Claude, Alt+Shift+K: gửi tất cả',
     items: (query) => {
       const q = query.trim().toLowerCase();
       return currentProblems()
@@ -518,6 +671,17 @@ function showProblems() {
           data: m,
         }))
         .filter((it) => !q || it.name.toLowerCase().includes(q) || it.detail.toLowerCase().includes(q));
+    },
+    // Alt+K: gửi lỗi đang chọn cho Claude, Alt+Shift+K: gửi tất cả (theo bộ lọc)
+    onKey(e, item, items) {
+      if (!e.altKey || e.ctrlKey || e.code !== 'KeyK' || !item) return false;
+      const refs = (e.shiftKey ? items.slice(0, 50) : [item]).map(({ data: m }) => ({
+        path: m.resource.fsPath,
+        from: m.startLineNumber,
+        note: m.message.replace(/\s*\n\s*/g, ' '),
+      }));
+      void workspace.sendToClaude(refs);
+      return true;
     },
     onPick: (it) =>
       void workspace.openPath(it.data.resource.fsPath, {
@@ -542,6 +706,10 @@ const commitPanel = new CommitPanel($('commit-view'), {
   saveAll: () => editor.saveAll(true),
   renameFile: (path) => workspace.renameFile(path),
   deleteFile: (path) => workspace.deleteFile(path),
+  async snapshot(cp) {
+    if (settings.current['history.enabled']) await historySnapshot(cp.root, 'edit', settings.current['history.days']).catch(() => {});
+  },
+  sendToClaude: (paths) => void workspace.sendToClaude(paths.map((path) => ({ path }))),
 });
 
 /** Số file thay đổi của project đang chọn, hiện trên nút Commit ở thanh bên trái */
@@ -579,6 +747,7 @@ async function showDiff(path: string, opts: { line?: number; file?: GitFile } = 
       status: file ? STATUS_LABEL[file.status] : undefined,
       rightLabel: file?.status === 'D' ? 'File đã bị xoá' : undefined,
       onOpenFile: file?.status === 'D' ? undefined : () => void workspace.openPath(path, opts.line),
+      onSend: file?.status === 'D' ? undefined : (from, to) => void workspace.sendToClaude([{ path, from, to }]),
     });
   } catch (e) {
     toast(`Không mở được so sánh: ${e}`, 'error');
@@ -626,6 +795,9 @@ function showTabMenu(path: string, x: number, y: number) {
   if (tools.length) tools[0].separator = true;
   items.push(...tools);
 
+  const history = pathMenu(path, false);
+  if (history.length) items.push({ ...history[0], separator: true }, ...history.slice(1));
+
   if (inProject)
     items.push(
       { label: 'Đổi tên…', action: () => void workspace.renameFile(path), separator: true },
@@ -654,6 +826,44 @@ const gutter = new GitGutter(editor.editor, {
   },
 });
 
+// ---------- Blame, định dạng, menu chuột phải của editor ----------
+
+let blameHead: string | null | undefined;
+const blame = new BlameView(
+  editor.editor,
+  () => (editor.activePath && editor.modelFor(editor.activePath) ? editor.activePath : null),
+  (hash) => {
+    if (!(layout.terminalVisible && layout.bottomTool === 'git')) toggleGitPanel();
+    void gitLog.reveal(hash);
+  },
+);
+
+/** Prettier của project nếu có dùng, không thì formatter của ngôn ngữ / LSP. */
+async function formatEditor() {
+  const model = editor.editor.getModel();
+  if (!model || (await tools.format(editor.editor, model))) return;
+  const action = editor.editor.getAction('editor.action.formatDocument');
+  if (action?.isSupported()) await action.run();
+}
+
+{
+  const { KeyMod: M, KeyCode: K } = monaco;
+  const add = (id: string, label: string, order: number, run: () => unknown, keybindings?: number[]) =>
+    editor.editor.addAction({ id, label, keybindings, contextMenuGroupId: '8_ge', contextMenuOrder: order, run: () => void run() });
+  const withFile = (f: (p: Project, path: string) => void) => () => {
+    const path = editor.activePath;
+    const p = path && workspace.projectOf(path);
+    if (p) f(p, path);
+  };
+  add('ge.sendToClaude', 'Gửi cho Claude', 1, sendSelection, [M.Alt | K.KeyK]);
+  add('ge.gitHistory', 'Lịch sử Git của file', 2, withFile((p, path) => openGitFileHistory(p.root, path, historyHooks)));
+  add('ge.localHistory', 'Local History', 3, withFile((p, path) => void openLocalHistory(p.root, path, historyHooks)));
+  add('ge.blame', 'Bật / tắt Git Blame', 4, () => blame.toggle());
+  add('ge.format', 'Định dạng file', 5, formatEditor, [M.CtrlCmd | M.Alt | K.KeyL]);
+  add('ge.eslintFix', 'ESLint: sửa mọi lỗi tự sửa được', 6, () => tools.fixAll(editor.editor));
+  monaco.editor.registerCommand('ge.eslint.fixAll', () => void tools.fixAll(editor.editor));
+}
+
 // ---------- Cài đặt (settings.json) ----------
 
 settings.onChange((s) => {
@@ -671,6 +881,7 @@ settings.onChange((s) => {
   const delay = Number(s['editor.autoSaveDelay']);
   editor.autoSaveDelay = Number.isFinite(delay) && delay > 0 ? Math.max(200, delay) : 0;
   for (const m of monaco.editor.getModels()) {
+    tools.schedule(m);
     m.updateOptions({ tabSize: s['editor.tabSize'], insertSpaces: s['editor.insertSpaces'] });
   }
 });
@@ -678,15 +889,16 @@ settings.onChange((s) => {
 // Format on save: chỉ với file đang hiển thị (dùng formatter của ngôn ngữ / LSP)
 editor.beforeSave = async (model, shown) => {
   if (!shown || !settings.current['editor.formatOnSave'] || settings.isSettingsFile(model.uri.fsPath)) return;
-  const action = editor.editor.getAction('editor.action.formatDocument');
-  if (action?.isSupported()) await action.run();
+  await formatEditor();
 };
 // settings.json không tự động lưu: lưu là áp dụng ngay, lưu lúc đang gõ dở sẽ báo lỗi JSON
 editor.autoSaveExclude = (path) => settings.isSettingsFile(path);
 // Lưu settings.json trong app = áp dụng ngay
 editor.afterSave = (path) => {
   if (settings.isSettingsFile(path)) void settings.reload();
+  if (path === editor.activePath) blame.refresh();
 };
+monaco.editor.onDidCreateModel((m) => m.onDidChangeContent(() => tools.schedule(m)));
 
 function openSettings() {
   if (settings.path) void workspace.openPath(settings.path);
@@ -779,6 +991,10 @@ window.addEventListener(
     else if (alt && !e.shiftKey && e.code === 'Digit0') toggleProjectView('commit');
     else if (alt && !e.shiftKey && e.code === 'Digit9') toggleGitPanel(); // WebStorm: Git
     else if (plain && e.shiftKey && e.key === 'Escape' && gitLog.hasFocus()) toggleGitPanel();
+    else if (alt && !e.shiftKey && e.code === 'Digit3') showTurns();
+    else if (alt && e.shiftKey && e.key === 'F10') void scripts.pick();
+    else if (ctrl && !e.shiftKey && e.key === 'F2') void scripts.stop(); // WebStorm: Stop
+    else if (e.ctrlKey && e.altKey && e.shiftKey && key === 'n') findSymbol();
     else if (ctrl && !e.shiftKey && e.code === 'Digit1') workspace.focusAi();
     else if (ctrl && !e.shiftKey && e.code === 'Digit2') showView('editor');
     else if (ctrl && e.code === 'Backquote') void (e.shiftKey ? workspace.newTerminal() : toggleTerminal());
@@ -792,6 +1008,11 @@ window.addEventListener(
     } else if (e.ctrlKey && e.altKey && !e.shiftKey && key === 's') openSettings();
     else if (e.ctrlKey && e.altKey && !e.shiftKey && key === 'k' && !inTerminal) commitPanel.commitAndPush();
     else if (inTerminal || inInput) handled = false; // còn lại để cho shell / Claude Code / ô nhập
+    else if (alt && !e.shiftKey && e.code === 'KeyK' && !isDiffOpen()) sendSelection();
+    else if (plain && e.shiftKey && e.key === 'F10' && !$('sidebar').contains(document.activeElement)) void scripts.runLast(); // WebStorm: Run
+    else if (ctrl && e.shiftKey && key === 'v' && view === 'editor' && preview.toggle()) {
+      // đã bật / tắt xem trước Markdown
+    } else if (ctrl && !e.shiftKey && key === 'f' && $('agents-view').contains(document.activeElement)) findSessions();
     else if (ctrl && e.shiftKey && (key === 'f' || key === 'r')) findInFiles(key === 'r');
     else if (ctrl && !e.shiftKey && key === 'k') {
       // WebStorm: Ctrl+K = Commit, Ctrl+Shift+K = Push
@@ -942,6 +1163,7 @@ renderAiPlaceholder(null);
 await Promise.all([
   ptyKillAll().catch(() => {}),
   unwatchAll().catch(() => {}),
+  nodeStopAll().catch(() => {}),
   invoke('lsp_stop_all').catch(() => {}),
 ]);
 await settings.load();

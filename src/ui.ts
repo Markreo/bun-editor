@@ -143,6 +143,24 @@ window.addEventListener('mousedown', (e) => {
 });
 window.addEventListener('blur', closeMenu);
 
+/** Có hộp thoại / menu nào nằm trên `own` không (để phím Esc chỉ đóng lớp trên cùng). */
+export function coveredByPopup(own?: HTMLElement) {
+  const layers = [...document.querySelectorAll<HTMLElement>('.modal-backdrop, .qp-backdrop, .context-menu')];
+  const top = layers[layers.length - 1];
+  return !!top && top !== own;
+}
+
+/** "Hôm nay 10:05", "Hôm qua 9:00", "03/12/2026 14:20" (ms) */
+export function fmtTime(ms: number) {
+  const d = new Date(ms);
+  const time = d.toLocaleTimeString('vi-VN', { hour: '2-digit', minute: '2-digit' });
+  const day = new Date();
+  if (d.toDateString() === day.toDateString()) return `Hôm nay ${time}`;
+  day.setDate(day.getDate() - 1);
+  if (d.toDateString() === day.toDateString()) return `Hôm qua ${time}`;
+  return `${d.toLocaleDateString('vi-VN', { day: '2-digit', month: '2-digit', year: 'numeric' })} ${time}`;
+}
+
 let toastTimer: number | undefined;
 
 /** Thông báo ngắn ở góc dưới. */

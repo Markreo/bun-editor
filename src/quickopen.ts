@@ -102,6 +102,8 @@ interface QuickPickOptions<T> {
   /** Tính danh sách kết quả theo query */
   items(query: string): PickItem<T>[];
   onPick(item: PickItem<T>, query: string): void;
+  /** Phím riêng trên mục đang chọn; trả về true nếu đã xử lý (hộp chọn đóng lại) */
+  onKey?(e: KeyboardEvent, item: PickItem<T> | undefined, items: PickItem<T>[]): boolean;
   /** Mục được chọn sẵn khi mới mở (mặc định 0) */
   initialIndex?(items: PickItem<T>[]): number;
 }
@@ -161,6 +163,7 @@ export function quickPick<T>(opts: QuickPickOptions<T>) {
 
   let first = true;
   const update = () => {
+    if (!backdrop.isConnected) return; // kết quả về sau khi đã đóng
     items = opts.items(input.value);
     sel = first && opts.initialIndex ? Math.min(opts.initialIndex(items), Math.max(items.length - 1, 0)) : 0;
     first = false;
@@ -177,6 +180,11 @@ export function quickPick<T>(opts: QuickPickOptions<T>) {
   input.addEventListener('input', update);
   input.addEventListener('keydown', (e) => {
     e.stopPropagation();
+    if (opts.onKey?.(e, items[sel], items)) {
+      e.preventDefault();
+      close(false);
+      return;
+    }
     if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
       e.preventDefault();
       if (!items.length) return;

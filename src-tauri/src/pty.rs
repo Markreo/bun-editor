@@ -76,6 +76,7 @@ pub fn pty_spawn(
     state: tauri::State<'_, Arc<PtyState>>,
     cwd: String,
     shell: Option<String>,
+    command: Option<Vec<String>>,
     cols: u16,
     rows: u16,
     on_event: Channel<PtyEvent>,
@@ -83,10 +84,15 @@ pub fn pty_spawn(
     let size = PtySize { rows: rows.max(2), cols: cols.max(10), pixel_width: 0, pixel_height: 0 };
     let pair = native_pty_system().openpty(size).map_err(|e| e.to_string())?;
 
-    let shell = shell.filter(|s| !s.is_empty()).unwrap_or_else(default_shell);
+    // `command`: chạy thẳng một lệnh (script của package.json), terminal kết thúc khi lệnh xong
+    let mut command = command.unwrap_or_default().into_iter();
+    let program = command.next();
+    let shell = program.clone().or(shell.filter(|s| !s.is_empty())).unwrap_or_else(default_shell);
     let mut cmd = CommandBuilder::new(&shell);
     let lower = shell.to_lowercase();
-    if lower.ends_with("pwsh.exe") || lower.ends_with("powershell.exe") {
+    if program.is_some() {
+        cmd.args(command);
+    } else if lower.ends_with("pwsh.exe") || lower.ends_with("powershell.exe") {
         cmd.arg("-NoLogo");
     }
     cmd.cwd(&cwd);

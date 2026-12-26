@@ -22,6 +22,14 @@ export interface Settings {
   'terminal.fontSize': number;
   /** Shell cho terminal mới; để trống = tự chọn (pwsh → powershell → cmd) */
   'terminal.shell': string;
+  /** Thông báo Windows khi phiên Claude xong / cần trả lời */
+  'claude.notifications': boolean;
+  /** Lưu các bản cũ của file (Local History, thay đổi theo lượt AI) */
+  'history.enabled': boolean;
+  'history.days': number;
+  /** Chạy ESLint / Prettier cài trong project */
+  'tools.eslint': boolean;
+  'tools.prettier': boolean;
 }
 
 export const DEFAULTS: Settings = {
@@ -38,6 +46,11 @@ export const DEFAULTS: Settings = {
   'terminal.fontFamily': "'Cascadia Mono', 'Cascadia Code', Consolas, 'Courier New', monospace",
   'terminal.fontSize': 13,
   'terminal.shell': '',
+  'claude.notifications': true,
+  'history.enabled': true,
+  'history.days': 7,
+  'tools.eslint': true,
+  'tools.prettier': true,
 };
 
 const DESCRIPTIONS: Record<keyof Settings, string> = {
@@ -54,6 +67,11 @@ const DESCRIPTIONS: Record<keyof Settings, string> = {
   'terminal.fontFamily': 'Font của terminal',
   'terminal.fontSize': 'Cỡ chữ terminal (px)',
   'terminal.shell': 'Shell cho terminal mới (vd "pwsh.exe", "cmd.exe", "C:\\\\Program Files\\\\Git\\\\bin\\\\bash.exe"); trống = tự chọn',
+  'claude.notifications': 'Thông báo của Windows khi phiên Claude chạy xong hoặc cần trả lời (chỉ khi cửa sổ không được focus)',
+  'history.enabled': 'Tự lưu bản cũ của file trên máy này (Local History, xem / hoàn tác thay đổi theo từng lượt AI)',
+  'history.days': 'Giữ bản cũ trong bao nhiêu ngày',
+  'tools.eslint': 'Báo lỗi bằng ESLint cài trong project (chạy cấu hình ESLint của project khi mở file)',
+  'tools.prettier': 'Định dạng bằng Prettier cài trong project (nếu project có cấu hình Prettier)',
 };
 
 function defaultFile() {

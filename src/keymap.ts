@@ -48,7 +48,6 @@ export function installWebStormKeymap(editor: monaco.editor.IStandaloneCodeEdito
     { keybinding: K.F2, command: 'editor.action.rename' },
     { keybinding: M.Shift | K.F6, command: 'editor.action.rename' },
     { keybinding: C | M.Alt | K.KeyO, command: 'editor.action.organizeImports' },
-    { keybinding: C | M.Alt | K.KeyL, command: 'editor.action.formatDocument' },
     // Gập code
     { keybinding: C | K.Minus, command: 'editor.fold' },
     { keybinding: C | K.Equal, command: 'editor.unfold' },
