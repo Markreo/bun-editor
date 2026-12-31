@@ -40,8 +40,8 @@ export interface CommitHooks {
   saveAll(): Promise<void>;
   /** Đổi tên file (hỏi tên mới); trả về đường dẫn mới, null nếu huỷ */
   renameFile(path: string): Promise<string | null>;
-  /** Xoá file vào Thùng rác (có hỏi lại) */
-  deleteFile(path: string): Promise<boolean>;
+  /** Xoá các file vào Thùng rác (hỏi lại một lần); trả về true nếu có file đã xoá */
+  deleteFiles(paths: string[]): Promise<boolean>;
   /** Chụp Local History trước khi bỏ thay đổi */
   snapshot(project: CommitProject): Promise<void>;
   /** Gửi các file cho phiên Claude (Alt+K) */
@@ -66,6 +66,9 @@ interface Row {
   file: GitFile | null; // null = dòng tiêu đề nhóm
 }
 
+/** Khoá của một dòng, không đổi khi danh sách được vẽ lại */
+const rowKey = (r: Row) => (r.file ? pathKey(r.file.path) : `:${r.group}`);
+
 const SKIP_KEY = 'ge.commit.skipHooks';
 
 const STATUS_TEXT: Record<string, string> = {
@@ -86,7 +89,12 @@ export class CommitPanel {
   private info: GitInfo | null | undefined;
   private states = new Map<string, ProjectState>();
   private rows: Row[] = [];
+  /** Dòng hiện tại (đích của ↑↓, Enter, F4…) */
   private sel = -1;
+  /** Các dòng đang chọn (rowKey): nhiều file, hoặc đúng một dòng tiêu đề nhóm */
+  private picked = new Set<string>();
+  /** Đầu cố định của vùng chọn Shift (rowKey) */
+  private anchor = '';
   private busy = false;
 
   private list: HTMLElement;
@@ -176,6 +184,8 @@ export class CommitPanel {
       this.setAmend(false);
       this.message.value = this.state()?.message ?? '';
       this.sel = -1;
+      this.picked.clear();
+      this.anchor = '';
     }
     this.render();
   }
@@ -209,6 +219,7 @@ export class CommitPanel {
 
   private render() {
     const p = this.project;
+    const oldRows = this.rows;
     this.list.replaceChildren();
     this.rows = [];
     this.renderBanner();
@@ -274,13 +285,35 @@ export class CommitPanel {
         const rel = relative(this.info.top, f.path);
         const dir = dirname(rel) === rel ? '' : dirname(rel);
         row.append(fbox, b, el('span', 'cm-name', basename(f.path)), el('span', 'cm-dir', dir));
-        row.title = `${rel}\n${STATUS_TEXT[f.status] ?? f.status}${f.oldPath ? ` (từ ${relative(this.info.top, f.oldPath)})` : ''}\nNhấn đúp / Ctrl+D: xem diff · F4: mở file · F2: đổi tên · Chuột phải: thêm`;
+        row.title = `${rel}\n${STATUS_TEXT[f.status] ?? f.status}${f.oldPath ? ` (từ ${relative(this.info.top, f.oldPath)})` : ''}\nNhấn đúp / Ctrl+D: xem diff · F4: mở file · F2: đổi tên · Shift / Ctrl+bấm: chọn nhiều file · Chuột phải: thêm`;
         this.addRow(row, id, f);
       }
     }
-    if (this.sel >= this.rows.length) this.sel = this.rows.length - 1;
-    this.rows[this.sel]?.el.classList.add('selected');
+    this.restoreSelection(oldRows);
     this.updateStatus();
+  }
+
+  /** Giữ các dòng đang chọn theo file (không theo vị trí) sau khi vẽ lại danh sách. */
+  private restoreSelection(oldRows: Row[]) {
+    const keys = this.rows.map(rowKey);
+    const current = oldRows[this.sel];
+    const firstOld = oldRows.findIndex((r) => this.picked.has(rowKey(r)));
+    const left = keys.filter((k) => this.picked.has(k));
+    if (left.length) {
+      const k = current && rowKey(current);
+      this.sel = keys.indexOf(k && left.includes(k) ? k : left[0]);
+    } else if (this.sel >= 0) {
+      // Mọi dòng đang chọn đã biến mất (vừa xoá, commit…): chọn dòng thế chỗ dòng đầu tiên
+      this.sel = Math.min(firstOld >= 0 ? firstOld : this.sel, keys.length - 1);
+      if (this.sel >= 0) left.push(keys[this.sel]);
+    }
+    this.picked = new Set(left);
+    if (!keys.includes(this.anchor)) this.anchor = keys[this.sel] ?? '';
+    this.paintSelection();
+  }
+
+  private paintSelection() {
+    for (const r of this.rows) r.el.classList.toggle('selected', this.picked.has(rowKey(r)));
   }
 
   private checkbox(checked: boolean, partial: boolean) {
@@ -296,13 +329,24 @@ export class CommitPanel {
   private addRow(rowEl: HTMLElement, group: GroupId, file: GitFile | null) {
     const i = this.rows.length;
     this.rows.push({ el: rowEl, group, file });
-    rowEl.onmousedown = () => this.select(i);
-    rowEl.ondblclick = () => (file ? this.view(file) : this.toggleGroup(group));
+    rowEl.onmousedown = (e) => {
+      const onBox = !!(e.target as HTMLElement).closest('.cm-check');
+      if (e.button === 2 || onBox) {
+        // Chuột phải / ô tick trên dòng đang chọn: giữ nguyên các dòng đã chọn
+        if (this.picked.has(rowKey(this.rows[i]))) this.sel = i;
+        else this.select(i);
+      } else if (e.shiftKey) this.selectRange(i);
+      else if (e.ctrlKey) this.togglePick(i);
+      else this.select(i);
+    };
+    rowEl.ondblclick = (e) => {
+      if (e.shiftKey || e.ctrlKey) return;
+      file ? this.view(file) : this.toggleGroup(group);
+    };
     if (file)
       rowEl.oncontextmenu = (e) => {
         e.preventDefault();
-        this.select(i);
-        this.fileMenu(file, e.clientX, e.clientY);
+        this.openFileMenu(file, e.clientX, e.clientY);
       };
     else if (group === 'changes')
       rowEl.oncontextmenu = (e) => {
@@ -330,12 +374,53 @@ export class CommitPanel {
 
   // ---------- Thao tác ----------
 
+  /** Chọn đúng một dòng. */
   private select(i: number) {
     if (i < 0 || i >= this.rows.length) return;
-    this.rows[this.sel]?.el.classList.remove('selected');
+    this.anchor = rowKey(this.rows[i]);
+    this.picked = new Set([this.anchor]);
+    this.moveTo(i);
+  }
+
+  /** Shift: chọn mọi file từ dòng neo tới dòng i (bỏ qua dòng tiêu đề nhóm). */
+  private selectRange(i: number) {
+    if (i < 0 || i >= this.rows.length) return;
+    const from = this.rows.findIndex((r) => rowKey(r) === this.anchor);
+    const range = from < 0 ? [] : this.rows.slice(Math.min(from, i), Math.max(from, i) + 1).filter((r) => r.file);
+    if (!range.length) {
+      this.select(i);
+      return;
+    }
+    this.picked = new Set(range.map(rowKey));
+    this.moveTo(i);
+  }
+
+  /** Ctrl+bấm: thêm / bớt một file (luôn còn ít nhất một dòng được chọn). */
+  private togglePick(i: number) {
+    const k = rowKey(this.rows[i]);
+    const files = this.pickedFiles();
+    if (!this.rows[i].file || !files.length) {
+      this.select(i);
+      return;
+    }
+    if (!this.picked.has(k)) this.picked.add(k);
+    else if (files.length > 1) {
+      this.picked.delete(k);
+      i = this.rows.findIndex((r) => this.picked.has(rowKey(r)));
+    }
+    this.anchor = rowKey(this.rows[i]);
+    this.moveTo(i, false);
+  }
+
+  private moveTo(i: number, scroll = true) {
     this.sel = i;
-    this.rows[i].el.classList.add('selected');
-    this.rows[i].el.scrollIntoView({ block: 'nearest' });
+    this.paintSelection();
+    if (scroll) this.rows[i].el.scrollIntoView({ block: 'nearest' });
+  }
+
+  /** Các file đang chọn (bôi đậm trên danh sách, khác với file được tick). */
+  private pickedFiles(): GitFile[] {
+    return this.rows.flatMap((r) => (r.file && this.picked.has(rowKey(r)) ? [r.file] : []));
   }
 
   private toggleGroup(id: GroupId) {
@@ -345,7 +430,11 @@ export class CommitPanel {
   }
 
   private checkGroup(id: GroupId, on: boolean) {
-    for (const f of id === 'changes' ? this.tracked() : this.unversioned()) this.setChecked(f, on);
+    this.checkFiles(id === 'changes' ? this.tracked() : this.unversioned(), on);
+  }
+
+  private checkFiles(files: GitFile[], on: boolean) {
+    for (const f of files) this.setChecked(f, on);
     this.render();
   }
 
@@ -516,6 +605,37 @@ export class CommitPanel {
     this.hooks.openFile(f.path);
   }
 
+  private openFileMenu(f: GitFile, x: number, y: number) {
+    const files = this.pickedFiles();
+    if (files.length > 1) this.multiMenu(files, x, y);
+    else this.fileMenu(f, x, y);
+  }
+
+  /** Menu khi đang chọn nhiều file. */
+  private multiMenu(files: GitFile[], x: number, y: number) {
+    const onDisk = files.filter((f) => f.status !== 'D');
+    const tracked = files.filter((f) => f.status !== 'U');
+    const allChecked = files.every((f) => this.isChecked(f));
+    const items: MenuItem[] = [
+      { label: `${allChecked ? 'Bỏ tick' : 'Tick'} ${files.length} file`, hint: 'Space', action: () => this.checkFiles(files, !allChecked) },
+    ];
+    if (tracked.length) items.push({ label: `Rollback ${tracked.length} file…`, hint: 'Ctrl+Alt+Z', action: () => void this.rollback(tracked) });
+    if (onDisk.length)
+      items.push(
+        { label: `Gửi ${onDisk.length} file cho Claude`, hint: 'Alt+K', action: () => this.hooks.sendToClaude(onDisk.map((f) => f.path)) },
+        { label: `Xoá ${onDisk.length} file…`, hint: 'Delete', action: () => void this.remove(onDisk), separator: true },
+      );
+    const root = this.project?.root ?? this.info?.top ?? '';
+    items.push(
+      { label: 'Sao chép đường dẫn', hint: 'Ctrl+Shift+C', action: () => this.copyPath(files.map((f) => f.path).join('\n')), separator: true },
+      {
+        label: 'Sao chép đường dẫn tương đối',
+        action: () => this.copyPath(files.map((f) => relative(root, f.path) || f.path).join('\n')),
+      },
+    );
+    showMenu(x, y, items);
+  }
+
   private fileMenu(f: GitFile, x: number, y: number) {
     const deleted = f.status === 'D';
     const items: MenuItem[] = [];
@@ -544,9 +664,10 @@ export class CommitPanel {
     if (!deleted) {
       items.push(
         { label: 'Đổi tên…', hint: 'F2', action: () => void this.rename(f), separator: true },
-        { label: 'Xoá', hint: 'Delete', action: () => void this.remove(f) },
+        { label: 'Xoá', hint: 'Delete', action: () => void this.remove([f]) },
       );
     }
+    if (!deleted) items.push({ ...explorerItem(f.path), separator: true });
     items.push(
       { label: 'Sao chép đường dẫn', hint: 'Ctrl+Shift+C', action: () => this.copyPath(f.path), separator: deleted },
       {
@@ -576,33 +697,35 @@ export class CommitPanel {
     await this.hooks.refreshGit(p);
   }
 
-  private async remove(f: GitFile) {
-    if (f.status === 'D') {
+  private async remove(files: GitFile[]) {
+    files = files.filter((f) => f.status !== 'D');
+    if (!files.length) {
       toast('File đã bị xoá');
       return;
     }
     const p = this.project;
-    if ((await this.hooks.deleteFile(f.path)) && p) await this.hooks.refreshGit(p);
+    if ((await this.hooks.deleteFiles(files.map((f) => f.path))) && p) await this.hooks.refreshGit(p);
     this.list.focus();
   }
 
   private onListKey(e: KeyboardEvent) {
     const r = this.rows[this.sel];
+    const picked = this.pickedFiles();
+    const go = (i: number) => (e.shiftKey ? this.selectRange(i) : this.select(i));
     let handled = true;
-    if (e.key === 'ArrowDown') this.select(Math.min(this.sel + 1, this.rows.length - 1));
-    else if (e.key === 'ArrowUp') this.select(Math.max(this.sel - 1, 0));
-    else if (e.key === 'Home') this.select(0);
-    else if (e.key === 'End') this.select(this.rows.length - 1);
+    if (e.key === 'ArrowDown') go(Math.min(this.sel + 1, this.rows.length - 1));
+    else if (e.key === 'ArrowUp') go(Math.max(this.sel - 1, 0));
+    else if (e.key === 'Home') go(0);
+    else if (e.key === 'End') go(this.rows.length - 1);
+    else if (e.ctrlKey && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 'a') this.selectAll();
     else if (e.key === ' ' && r) {
-      if (r.file) {
-        this.setChecked(r.file, !this.isChecked(r.file));
-        this.render();
-      } else {
+      if (picked.length) this.checkFiles(picked, !picked.every((f) => this.isChecked(f)));
+      else {
         const files = r.group === 'changes' ? this.tracked() : this.unversioned();
         this.checkGroup(r.group, !files.every((f) => this.isChecked(f)));
       }
     } else if (e.ctrlKey && e.altKey && !e.shiftKey && e.key.toLowerCase() === 'z' && r) {
-      void this.rollback(r.file ? [r.file] : this.tracked().filter((f) => this.isChecked(f)));
+      void this.rollback(picked.length ? picked : this.tracked().filter((f) => this.isChecked(f)));
     } else if (e.key === 'Enter' && r?.file) {
       this.view(r.file);
     } else if ((e.key === 'Enter' || (e.key.toLowerCase() === 'd' && e.ctrlKey)) && r) {
@@ -612,14 +735,15 @@ export class CommitPanel {
     } else if (e.key === 'F4' && r?.file) {
       this.open(r.file);
     } else if (e.key === 'F2' && !e.ctrlKey && !e.altKey && r?.file) {
-      void this.rename(r.file);
-    } else if (e.key === 'Delete' && r?.file) {
-      void this.remove(r.file);
-    } else if (e.ctrlKey && e.shiftKey && e.key.toLowerCase() === 'c' && r?.file) {
-      this.copyPath(r.file.path);
+      if (picked.length > 1) toast('Chỉ đổi tên được từng file một');
+      else void this.rename(r.file);
+    } else if (e.key === 'Delete' && picked.length) {
+      void this.remove(picked);
+    } else if (e.ctrlKey && e.shiftKey && e.key.toLowerCase() === 'c' && picked.length) {
+      this.copyPath(picked.map((f) => f.path).join('\n'));
     } else if ((e.key === 'ContextMenu' || (e.shiftKey && e.key === 'F10')) && r?.file) {
       const rect = r.el.getBoundingClientRect();
-      this.fileMenu(r.file, rect.left + 40, rect.bottom);
+      this.openFileMenu(r.file, rect.left + 40, rect.bottom);
     } else if ((e.key === 'ArrowLeft' || e.key === 'ArrowRight') && r) {
       const collapsed = this.state()!.collapsed.has(r.group);
       if (!r.file && collapsed === (e.key === 'ArrowRight')) this.toggleGroup(r.group);
@@ -631,15 +755,25 @@ export class CommitPanel {
     }
   }
 
+  /** Ctrl+A: chọn mọi file đang hiện (không tính nhóm đang thu gọn). */
+  private selectAll() {
+    const files = this.rows.filter((r) => r.file);
+    if (!files.length) return;
+    this.picked = new Set(files.map(rowKey));
+    this.anchor = rowKey(files[0]);
+    this.moveTo(this.rows.indexOf(files[files.length - 1]), false);
+  }
+
   hasListFocus() {
     return this.list.contains(document.activeElement);
   }
 
-  /** File ở dòng đang chọn (dòng nhóm: các file đã tick) — cho Alt+K. */
+  /** Các file đang chọn (dòng nhóm: các file đã tick) — cho Alt+K. */
   selectedPaths() {
+    const picked = this.pickedFiles();
+    if (picked.length) return picked.map((f) => f.path);
     const r = this.rows[this.sel];
     if (!r) return [];
-    if (r.file) return [r.file.path];
     return (r.group === 'changes' ? this.tracked() : this.unversioned()).filter((f) => this.isChecked(f)).map((f) => f.path);
   }
 
@@ -667,7 +801,6 @@ export class CommitPanel {
       return;
     }
     if (!files.length && !amend) {
-    if (!deleted) items.push({ ...explorerItem(f.path), separator: true });
       this.updateStatus('Chưa chọn file nào để commit', true);
       return;
     }

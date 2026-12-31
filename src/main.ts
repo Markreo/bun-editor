@@ -705,7 +705,7 @@ const commitPanel = new CommitPanel($('commit-view'), {
   },
   saveAll: () => editor.saveAll(true),
   renameFile: (path) => workspace.renameFile(path),
-  deleteFile: (path) => workspace.deleteFile(path),
+  deleteFiles: (paths) => workspace.deleteFiles(paths),
   async snapshot(cp) {
     if (settings.current['history.enabled']) await historySnapshot(cp.root, 'edit', settings.current['history.days']).catch(() => {});
   },

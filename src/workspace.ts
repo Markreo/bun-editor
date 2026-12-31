@@ -794,10 +794,50 @@ export class Workspace {
     return p ? this.renameEntry(p, { path, isDir: false }) : null;
   }
 
-  /** Xoá file vào Thùng rác (dùng từ tab Commit). */
+  /** Xoá file vào Thùng rác (dùng từ menu của tab). */
   async deleteFile(path: string) {
     const p = this.projectOf(path) ?? this.active;
     return p ? this.deleteEntry(p, { path, isDir: false }) : false;
+  }
+
+  /** Xoá nhiều file vào Thùng rác, chỉ hỏi một lần (dùng từ tab Commit). Trả về true nếu có file đã xoá. */
+  async deleteFiles(paths: string[]) {
+    if (paths.length <= 1) return paths.length ? this.deleteFile(paths[0]) : false;
+    const shown = paths.slice(0, 10).map((x) => `• ${basename(x)}`);
+    if (paths.length > shown.length) shown.push(`… và ${paths.length - shown.length} file khác`);
+    const ok = await choose(
+      'Xoá',
+      `Chuyển ${paths.length} file vào Thùng rác?\n${shown.join('\n')}`,
+      [
+        { label: `Xoá ${paths.length} file`, value: true, primary: true },
+        { label: 'Huỷ', value: false },
+      ],
+      false,
+    );
+    if (!ok) return false;
+    const deleted: string[] = [];
+    const errors: string[] = [];
+    await withStatus(
+      `Đang xoá ${paths.length} file…`,
+      (async () => {
+        for (const path of paths) {
+          try {
+            await deletePath(path);
+            deleted.push(path);
+          } catch (e) {
+            errors.push(`${basename(path)}: ${e}`);
+          }
+        }
+      })(),
+    );
+    for (const path of deleted) {
+      const p = this.projectOf(path) ?? this.active;
+      if (p) p.files = null;
+      await this.editor.pathDeleted(path);
+    }
+    if (errors.length) toast(`Không xoá được ${errors.length} / ${paths.length} file. ${errors[0]}`, 'error');
+    else toast(`Đã chuyển ${deleted.length} file vào Thùng rác`);
+    return deleted.length > 0;
   }
 
   /** Chọn file đang mở trên cây thư mục (Alt+F1). */
@@ -1148,6 +1188,7 @@ export class Workspace {
       { label: 'Phiên Claude mới ở đây', action: () => void this.newAgentSession(p, w.path) },
       { label: 'Terminal ở đây', action: () => void this.newTerminal(p, w.path) },
       { label: 'Mở như một project', action: () => void this.add(w.path) },
+      explorerItem(w.path),
       { label: 'Sao chép đường dẫn', action: () => void navigator.clipboard.writeText(w.path) },
       { label: 'Xoá worktree…', action: () => void this.removeWorktree(p, w), separator: true },
     ];
@@ -1188,7 +1229,6 @@ export class Workspace {
     const s = p && this.ai.activeFor(p.key);
     this.hooks.onAiChange(p && s ? this.sessionTitle(p, s.agentId) : null, s?.state ?? 'idle');
     if (p && !s) this.hooks.renderAiPlaceholder(p);
-      explorerItem(w.path),
   }
 
   setMode(mode: SidebarMode) {
