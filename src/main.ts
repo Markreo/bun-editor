@@ -581,6 +581,7 @@ $('btn-refresh').onclick = () => {
     if (workspace.active) void workspace.refreshGitNow(workspace.active);
   } else void workspace.refreshAllSessions();
 };
+$('btn-locate').onclick = () => void locateActiveFile();
 $('btn-collapse').onclick = () => workspace.collapseAllTrees();
 $('btn-new-branch').onclick = () => commitPanel.newBranch();
 $('btn-update-project').onclick = () => commitPanel.updateProject();
@@ -953,6 +954,23 @@ function toggleProjectView(mode: SidebarMode) {
   if (mode === 'files') void workspace.revealActiveFile();
 }
 
+/** Nút "Chọn file đang mở" / Alt+F1: chuyển sang cây thư mục, mở các thư mục cha và chọn file. */
+async function locateActiveFile() {
+  const path = editor.activePath;
+  if (!path) {
+    toast('Chưa có file nào đang mở');
+    return;
+  }
+  if (layout.mode !== 'files') setMode('files');
+  $('files-view').focus({ preventScroll: true });
+  if (await workspace.revealFile(path)) return;
+  toast(
+    workspace.projectOf(path) === workspace.active
+      ? `Không thấy ${basename(path)} trên cây (có thể đang ẩn do .gitignore)`
+      : `${basename(path)} nằm ngoài project đang chọn`,
+  );
+}
+
 // Shift hai lần liên tiếp = Search Everywhere (ở đây: Go to File)
 let lastShift = 0;
 window.addEventListener(
@@ -1030,7 +1048,7 @@ window.addEventListener(
     } else if (ctrl && e.key === 'Tab') editor.cycle(e.shiftKey ? -1 : 1);
     else if (alt && !e.shiftKey && (e.key === 'ArrowLeft' || e.key === 'ArrowRight') && view === 'editor')
       editor.cycle(e.key === 'ArrowLeft' ? -1 : 1);
-    else if (alt && !e.shiftKey && e.key === 'F1') void workspace.revealActiveFile();
+    else if (alt && !e.shiftKey && e.key === 'F1') void locateActiveFile();
     else if (plain && !e.shiftKey && e.key === 'Escape' && $('sidebar').contains(document.activeElement)) {
       showView(view); // Esc trên sidebar: quay về vùng chính
     } else if (!inEditor && ctrl && (key === 'p' || key === 'r' || key === 'f' || key === 'w')) {

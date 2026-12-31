@@ -295,22 +295,29 @@ export class FileTree {
     }
   }
 
-  /** Mở các thư mục cha, chọn và cuộn tới `path` (nếu nằm trong project). */
-  async reveal(path: string) {
-    if (!this.root) return;
+  /** Mở các thư mục cha, chọn và cuộn tới `path` (nếu nằm trong project). Trả về false nếu cây không có mục đó. */
+  async reveal(path: string): Promise<boolean> {
+    if (!this.root) return false;
     const rootKey = pathKey(this.root);
     const target = pathKey(path);
-    if (!target.startsWith(rootKey + '\\')) return;
+    if (!target.startsWith(rootKey + '\\')) return false;
     // Các thư mục từ gốc xuống tới thư mục chứa path
     const chain: string[] = [];
     for (let d = dirname(path); pathKey(d) !== rootKey && d.length > 3; d = dirname(d)) chain.unshift(pathKey(d));
     for (const k of chain) {
       if (!this.expanded.has(k)) {
-        if (!this.rows.has(k)) return; // chưa tải (ví dụ bị gitignore ẩn)
+        if (!this.rows.has(k)) return false; // chưa tải (ví dụ bị gitignore ẩn)
         await this.toggle(k);
       }
     }
-    if (this.rows.has(target)) this.select(target, true);
+    const info = this.rows.get(target);
+    if (!info) return false;
+    this.select(target);
+    // Ngoài vùng nhìn (hoặc bị tiêu đề project dính ở trên che) thì cuộn ra giữa
+    const view = this.container.closest('.side-view')?.getBoundingClientRect();
+    const r = info.row.getBoundingClientRect();
+    if (view && (r.top < view.top + 40 || r.bottom > view.bottom)) info.row.scrollIntoView({ block: 'center' });
+    return true;
   }
 
   /** Đánh dấu file đang mở trong editor. */

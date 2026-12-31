@@ -840,17 +840,17 @@ export class Workspace {
     return deleted.length > 0;
   }
 
-  /** Chọn file đang mở trên cây thư mục (Alt+F1). */
+  /** Chọn file đang mở trên cây thư mục. */
   async revealActiveFile() {
-    await this.revealFile(this.editor.activePath);
+    return this.revealFile(this.editor.activePath);
   }
 
-  /** Chọn file trên cây thư mục của project đang chọn. */
-  async revealFile(path: string | null) {
+  /** Chọn file trên cây thư mục của project đang chọn. Trả về false nếu cây không có file đó. */
+  async revealFile(path: string | null): Promise<boolean> {
     const p = this.active;
-    if (!p || !path) return;
+    if (!p || !path) return false;
     if (p.collapsed) this.setCollapsed(p, false);
-    await p.tree.reveal(path);
+    return p.tree.reveal(path);
   }
 
   // ---------- Git ----------

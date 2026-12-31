@@ -34,6 +34,8 @@ Yêu cầu môi trường: Rust (stable, MSVC toolchain), Node.js, Git, WebView2
 - B4. **Trạng thái Git trên cây**: màu + ký hiệu cho file đã sửa (M), mới (U/A), xoá (D), xung đột (C); thư mục cha được tô khi có file con thay đổi. Cập nhật theo sự kiện file (debounce) và khi focus lại cửa sổ.
 - B5. ~~Tab xem trước~~ — bỏ: click chỉ chọn, nhấn đúp / F4 / Enter mới mở file (AI là chính). Cây điều hướng được bằng bàn phím (mũi tên, Home/End, Enter/F4).
 
+- B6. **Chọn file đang mở**: nút hình bia trên header cây thư mục (hoặc Alt+F1) mở các thư mục cha, chọn và cuộn tới file đang mở trong editor, rồi focus cây; đang ở tab khác của sidebar thì Alt+F1 chuyển sang cây. File bị ẩn do `.gitignore` hoặc nằm ngoài project thì báo.
+
 ### C. Editor
 - C1. Nhiều tab, đánh dấu chưa lưu, Ctrl+S, Ctrl+Shift+S (lưu tất cả), đóng tab hỏi lưu nếu chưa lưu. Chuột phải vào tab: đóng (tab này / các tab khác / bên trái / bên phải / tất cả), sao chép đường dẫn, chọn trên cây thư mục, xem diff (file có thay đổi), mở terminal tại thư mục, đổi tên, xoá.
 - C1c. **Xem trước Markdown / ảnh**: file `.md` và `.svg` có nút chọn Code / Song song / Xem trước (Ctrl+Shift+V); ảnh local hiện ngay, ảnh trên mạng không tự tải (thành link), HTML được lọc bằng DOMPurify, link tương đối mở file trong editor. File ảnh (png, jpg, gif, webp…) mở thành tab xem ảnh, chỉ đọc.
