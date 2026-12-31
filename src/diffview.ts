@@ -178,6 +178,7 @@ export function openDiff(req: DiffRequest) {
     wordWrap: 'off',
     stickyScroll: { enabled: false },
     renderWhitespace: 'selection',
+    roundedSelection: false, // góc bo của Monaco vẽ bằng nền editor, lộ ra trên dòng có màu
     // Không tô mọi chỗ trùng từ dưới con trỏ (ví dụ mọi "export") — rối mắt khi so sánh
     occurrencesHighlight: 'off',
     selectionHighlight: false,

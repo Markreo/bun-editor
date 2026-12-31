@@ -141,6 +141,7 @@ function show(path: string, title: string, v: ConflictVersions, apply: (content:
       folding: false,
       stickyScroll: { enabled: false },
       occurrencesHighlight: 'off',
+      roundedSelection: false, // góc bo của Monaco vẽ bằng nền editor, lộ ra trên dòng có màu
       lineNumbersMinChars: 3,
       fixedOverflowWidgets: true,
       useShadowDOM: false,

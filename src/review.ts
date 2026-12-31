@@ -90,6 +90,7 @@ export function openReview(opts: ReviewOptions) {
     minimap: { enabled: false },
     scrollBeyondLastLine: false,
     hideUnchangedRegions: { enabled: true },
+    roundedSelection: false, // góc bo của Monaco vẽ bằng nền editor, lộ ra trên dòng có màu
     fixedOverflowWidgets: true,
   });
 

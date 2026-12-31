@@ -2329,6 +2329,12 @@ button:focus-visible { outline: 2px solid var(--focus); outline-offset: 1px; }
 .wd-num.cur { color: var(--wd-ln-cur); }
 /* Đường kẻ dọc mảnh tách vùng số dòng với code, như WebStorm */
 .wd-pane-right .monaco-editor .margin { box-shadow: inset -1px 0 0 var(--wd-sep); }
+/* Vùng bôi chọn nằm trên mọi nền highlight (cùng từ, dấu ngoặc, dòng thay đổi…): Monaco vẽ các nền đó
+   sau vùng chọn nên nền đục che mất nó. Gạch chân lỗi, dấu khoảng trắng, kết quả tìm hiện tại vẫn ở trên. */
+.monaco-editor .view-overlays { isolation: isolate; }
+.monaco-editor .view-overlays .cslr { z-index: 1; }
+.monaco-editor .view-overlays :is(.core-guide, .mwh, .currentFindMatch, .cdr[class*='squiggly-']) { z-index: 2; }
+
 /* Tô dòng trong hai editor */
 .monaco-editor .wd-line.wd-inserted { background: var(--wd-ins); }
 .monaco-editor .wd-line.wd-modified { background: var(--wd-mod); }
