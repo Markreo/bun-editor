@@ -1,4 +1,5 @@
 // Thành phần UI nhỏ: hộp thoại chọn, menu chuột phải, thông báo.
+import { showInExplorer } from './api';
 
 export function el<K extends keyof HTMLElementTagNameMap>(
   tag: K,
@@ -109,6 +110,16 @@ export interface MenuItem {
   hint?: string;
   separator?: boolean;
 }
+
+export function openInExplorer(path: string) {
+  showInExplorer(path).catch((e) => toast(String(e), 'error'));
+}
+
+/** Mục menu "Mở trong File Explorer" (dùng chung cho mọi menu có đường dẫn) */
+export const explorerItem = (path: string): MenuItem => ({
+  label: 'Mở trong File Explorer',
+  action: () => openInExplorer(path),
+});
 
 let openMenu: HTMLElement | null = null;
 

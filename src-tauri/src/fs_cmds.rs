@@ -131,6 +131,41 @@ pub fn open_url(url: String) -> Result<(), String> {
     cmd.arg(url).spawn().map(|_| ()).map_err(|e| format!("Không mở được trình duyệt: {e}"))
 }
 
+/// Tham số cho explorer.exe: thư mục thì mở ra, file thì mở thư mục chứa nó và chọn sẵn file.
+/// Explorer tự tách tham số theo dấu phẩy nên đường dẫn phải nằm trong ngoặc kép.
+fn explorer_arg(path: &str) -> Result<String, String> {
+    let path = path.replace('/', "\\");
+    if path.contains('"') {
+        return Err("Đường dẫn không hợp lệ".into());
+    }
+    // Đường dẫn không tồn tại thì Explorer lặng lẽ mở thư mục Documents
+    let meta = std::fs::metadata(&path).map_err(|_| format!("Không còn trên đĩa: {path}"))?;
+    Ok(if meta.is_dir() { format!("\"{path}\"") } else { format!("/select,\"{path}\"") })
+}
+
+/// Mở file / thư mục trong File Explorer của Windows.
+#[tauri::command]
+pub async fn show_in_explorer(path: String) -> Result<(), String> {
+    #[cfg(windows)]
+    return tauri::async_runtime::spawn_blocking(move || {
+        use std::os::windows::process::CommandExt;
+        // raw_arg: cách đặt ngoặc kép mặc định của Rust làm hỏng `/select,"…"`.
+        // Không xét mã thoát: explorer.exe trả về 1 cả khi thành công.
+        std::process::Command::new("explorer.exe")
+            .raw_arg(explorer_arg(&path)?)
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| format!("Không mở được File Explorer: {e}"))
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+        Err("Chỉ hỗ trợ trên Windows".into())
+    }
+}
+
 /// Tạo file rỗng (lỗi nếu đã tồn tại).
 #[tauri::command]
 pub fn create_file(path: String) -> Result<(), String> {
@@ -286,6 +321,22 @@ pub async fn write_file(path: String, content: String, bom: bool) -> Result<(), 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn explorer_arg_file_and_dir() {
+        let base = std::env::temp_dir().join(format!("ge explorer, thử {}", std::process::id()));
+        std::fs::create_dir_all(&base).unwrap();
+        let file = base.join("a, b.txt");
+        std::fs::write(&file, "").unwrap();
+        let (dir, file) = (base.to_string_lossy().into_owned(), file.to_string_lossy().into_owned());
+
+        assert_eq!(explorer_arg(&dir).unwrap(), format!("\"{dir}\""));
+        assert_eq!(explorer_arg(&file.replace('\\', "/")).unwrap(), format!("/select,\"{file}\""));
+        assert!(explorer_arg(&format!("{dir}\\không có")).is_err());
+
+        std::fs::remove_dir_all(&base).unwrap();
+    }
 
     #[test]
     fn copy_file_and_dir() {

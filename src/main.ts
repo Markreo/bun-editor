@@ -24,7 +24,7 @@ import { invoke } from '@tauri-apps/api/core';
 import { basename, dirname, pathKey, relative } from './path';
 import { settings } from './settings';
 import { TerminalPanel } from './terminal';
-import { choose, el, MenuItem, showMenu, toast } from './ui';
+import { choose, el, explorerItem, MenuItem, openInExplorer, showMenu, toast } from './ui';
 import { ClaudeRef, Project, recentProjects, SidebarMode, STATE_TEXT, timeAgo, Workspace } from './workspace';
 
 const $ = <T extends HTMLElement = HTMLElement>(id: string) => document.getElementById(id) as T;
@@ -791,6 +791,7 @@ function showTabMenu(path: string, x: number, y: number) {
       },
     });
   if (changed) tools.push({ label: 'Xem thay đổi (diff)', action: () => void showDiff(path) });
+  tools.push(explorerItem(path));
   if (p) tools.push({ label: 'Mở terminal tại thư mục này', action: () => void workspace.newTerminal(p, dirname(path)) });
   if (tools.length) tools[0].separator = true;
   items.push(...tools);
@@ -861,6 +862,7 @@ async function formatEditor() {
   add('ge.blame', 'Bật / tắt Git Blame', 4, () => blame.toggle());
   add('ge.format', 'Định dạng file', 5, formatEditor, [M.CtrlCmd | M.Alt | K.KeyL]);
   add('ge.eslintFix', 'ESLint: sửa mọi lỗi tự sửa được', 6, () => tools.fixAll(editor.editor));
+  add('ge.showInExplorer', 'Mở trong File Explorer', 7, () => editor.activePath && openInExplorer(editor.activePath));
   monaco.editor.registerCommand('ge.eslint.fixAll', () => void tools.fixAll(editor.editor));
 }
 

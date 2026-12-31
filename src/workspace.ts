@@ -36,7 +36,7 @@ import { fuzzy, quickPick, searchFiles, splitLine } from './quickopen';
 import { settings } from './settings';
 import { AgentState, TerminalPanel, TermSession } from './terminal';
 import { FileTree, TreeEntry } from './tree';
-import { choose, el, MenuItem, promptText, showMenu, toast, withStatus } from './ui';
+import { choose, el, explorerItem, MenuItem, promptText, showMenu, toast, withStatus } from './ui';
 
 export type SidebarMode = 'files' | 'agents' | 'commit';
 
@@ -450,6 +450,7 @@ export class Workspace {
         { label: 'Phiên Claude mới', action: () => void this.newAgentSession(p) },
         { label: 'Phiên Claude mới trong worktree…', action: () => this.newWorktreeSession(p) },
         { label: 'Terminal mới', action: () => void this.newTerminal(p) },
+        explorerItem(p.root),
         { label: 'Sao chép đường dẫn', action: () => void navigator.clipboard.writeText(p.root) },
         { label: 'Đóng project', action: () => void this.close(p) },
       ]);
@@ -622,7 +623,8 @@ export class Workspace {
       items.push({ label: 'Chạy Claude Code tại đây (terminal)', action: () => void this.newTerminal(p, dir, 'claude') });
     }
     items.push(
-      { label: 'Sao chép đường dẫn', hint: 'Ctrl+Shift+C', action: () => void navigator.clipboard.writeText(target.path), separator: true },
+      { ...explorerItem(target.path), separator: true },
+      { label: 'Sao chép đường dẫn', hint: 'Ctrl+Shift+C', action: () => void navigator.clipboard.writeText(target.path) },
       {
         label: 'Sao chép đường dẫn tương đối',
         action: () => void navigator.clipboard.writeText(relative(p.root, target.path) || '.'),
@@ -1186,6 +1188,7 @@ export class Workspace {
     const s = p && this.ai.activeFor(p.key);
     this.hooks.onAiChange(p && s ? this.sessionTitle(p, s.agentId) : null, s?.state ?? 'idle');
     if (p && !s) this.hooks.renderAiPlaceholder(p);
+      explorerItem(w.path),
   }
 
   setMode(mode: SidebarMode) {

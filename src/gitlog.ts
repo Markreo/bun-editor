@@ -14,7 +14,7 @@ import {
 } from './api';
 import { openDiff } from './diffview';
 import { basename, dirname } from './path';
-import { el, MenuItem, showMenu, toast } from './ui';
+import { el, explorerItem, MenuItem, showMenu, toast } from './ui';
 
 export interface GitLogProject {
   key: string;
@@ -546,7 +546,7 @@ export class GitLogPanel {
     const f = this.fileRows[i];
     if (!f) return;
     const items: MenuItem[] = [{ label: 'Show Diff', hint: 'Ctrl+D', action: f.diff }];
-    if (f.open && this.info?.top) items.push({ label: 'Mở bản hiện tại', hint: 'F4', action: f.open });
+    if (f.open && this.info?.top) items.push({ label: 'Mở bản hiện tại', hint: 'F4', action: f.open }, explorerItem(this.abs(f.path)));
     items.push({ label: 'Sao chép đường dẫn', hint: 'Ctrl+Shift+C', action: () => copy(f.path, 'Đã sao chép đường dẫn') });
     showMenu(x, y, items);
   }

@@ -22,7 +22,7 @@ import { openConflict } from './conflicts';
 import { stashDialog } from './filehistory';
 import { basename, dirname, pathKey, relative } from './path';
 import { badgeFor } from './tree';
-import { choose, el, MenuItem, showMenu, statusTask, toast, withStatus } from './ui';
+import { choose, el, explorerItem, MenuItem, showMenu, statusTask, toast, withStatus } from './ui';
 
 export interface CommitProject {
   key: string;
@@ -548,7 +548,7 @@ export class CommitPanel {
       );
     }
     items.push(
-      { label: 'Sao chép đường dẫn', hint: 'Ctrl+Shift+C', action: () => this.copyPath(f.path), separator: true },
+      { label: 'Sao chép đường dẫn', hint: 'Ctrl+Shift+C', action: () => this.copyPath(f.path), separator: deleted },
       {
         label: 'Sao chép đường dẫn tương đối',
         action: () => this.copyPath(relative(this.project?.root ?? this.info?.top ?? '', f.path) || f.path),
@@ -667,6 +667,7 @@ export class CommitPanel {
       return;
     }
     if (!files.length && !amend) {
+    if (!deleted) items.push({ ...explorerItem(f.path), separator: true });
       this.updateStatus('Chưa chọn file nào để commit', true);
       return;
     }

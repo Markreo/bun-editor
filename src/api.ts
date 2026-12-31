@@ -387,6 +387,8 @@ export const searchClaudeSessions = (roots: string[], query: string) =>
 
 export const readBinary = (path: string) => invoke<ArrayBuffer>('read_binary', { path });
 export const openUrl = (url: string) => invoke<void>('open_url', { url });
+/** Mở trong File Explorer: thư mục thì mở ra, file thì chọn sẵn trong thư mục chứa nó */
+export const showInExplorer = (path: string) => invoke<void>('show_in_explorer', { path });
 export const notify = (title: string, body: string) => invoke<void>('notify', { title, body });
 
 export type NodeEvent = { type: 'message'; data: string } | { type: 'exit' };

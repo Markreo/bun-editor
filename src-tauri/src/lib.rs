@@ -84,6 +84,7 @@ pub fn run() {
             notify,
             fs_cmds::read_binary,
             fs_cmds::open_url,
+            fs_cmds::show_in_explorer,
             sessions::search_claude_sessions,
             hooks::claude_hooks_prepare,
             history::history_snapshot,

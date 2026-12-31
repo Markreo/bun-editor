@@ -29,6 +29,7 @@ Yêu cầu môi trường: Rust (stable, MSVC toolchain), Node.js, Git, WebView2
 ### B. Cây thư mục
 - B1. Lazy-load thư mục con; ẩn file theo `.gitignore` (có nút bật/tắt hiện file ẩn).
 - B2. Tạo file/thư mục, đổi tên, xoá (vào Recycle Bin), kéo thả để di chuyển. Ctrl+C / Ctrl+V chép file / thư mục (kể cả sang project khác, và hai chiều với Windows Explorer; Ctrl+X ở Explorer cũng chỉ chép): dán vào thư mục đang chọn hoặc thư mục chứa file đang chọn, trùng tên thì hỏi tên mới (gợi ý `tên-copy.ts`), không ghi đè.
+- B2b. **Mở trong File Explorer** (menu chuột phải của cây, tiêu đề project, worktree, tab file, editor, file trong tab Commit / Git Log): thư mục thì mở ra, file thì mở thư mục chứa và chọn sẵn file; file không còn trên đĩa thì báo lỗi.
 - B3. Tự cập nhật khi file trên đĩa thay đổi (AI sửa/tạo/xoá file).
 - B4. **Trạng thái Git trên cây**: màu + ký hiệu cho file đã sửa (M), mới (U/A), xoá (D), xung đột (C); thư mục cha được tô khi có file con thay đổi. Cập nhật theo sự kiện file (debounce) và khi focus lại cửa sổ.
 - B5. ~~Tab xem trước~~ — bỏ: click chỉ chọn, nhấn đúp / F4 / Enter mới mở file (AI là chính). Cây điều hướng được bằng bàn phím (mũi tên, Home/End, Enter/F4).
